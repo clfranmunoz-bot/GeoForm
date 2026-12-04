@@ -107,7 +107,7 @@ class Project:
         from .estimation import Variogram, domain_block_model, domain_composites
 
         dom = self.cfg["domain"]
-        xyz, vals, _ = domain_composites(self.collars, self.surveys, self.intervals, self.assays,
+        xyz, vals, hids = domain_composites(self.collars, self.surveys, self.intervals, self.assays,
                                          dom, self.cfg["composite"])
         if len(vals) < 10:
             self.log(f"Estimación omitida: solo {len(vals)} compósitos en {dom or 'todo'}")
@@ -126,7 +126,7 @@ class Project:
             from .estimation import cross_validate
             from .pit import optimize
 
-            self.blocks = domain_block_model(self.model, dom, xyz, vals, tuple(self.cfg["block"]), self.vario, self.cfg["method"])
+            self.blocks = domain_block_model(self.model, dom, xyz, vals, hids, tuple(self.cfg["block"]), self.vario, self.cfg["method"])
             self.xval = cross_validate(xyz, vals, self.vario)
             self.log("Validación cruzada: " + ", ".join(f"{k} {v:.3f}" for k, v in self.xval[2].items()))
             if self.cfg["simulations"]:
@@ -176,17 +176,17 @@ class Project:
             g, inside = regularize(g, np.array(self.blocks.dimensions) - 1, f)
             g[inside == 0] = np.nan
         bv = float(np.prod(self.cfg["block"])) * np.prod(f)
-        return grade_tonnage(g, bv, self.density(self.cfg["domain"]), self.cfg["cutoffs"])
+        return grade_tonnage(g, bv, self.density(self.cfg["domain"]), self.cfg["cutoffs"], self.cfg["unit"])
 
     def classification(self, cutoff=0.0):
-        """[(categoría, t, ley, metal)] sobre la ley de corte (metal en t; ley en % -> /100)."""
-        from .estimation import CLASSES
+        """[(categoría, t, ley, metal)] sobre la ley de corte (metal en t, según la unidad de ley)."""
+        from .estimation import CLASSES, metal_factor
 
         if self.blocks is None:
             return []
         g, c = self.blocks.cell_data["grade"], self.blocks.cell_data["class"]
         bt = float(np.prod(self.cfg["block"])) * self.density(self.cfg["domain"])
-        k = 0.01 if self.cfg["unit"] == "%" else 1.0
+        k = metal_factor(self.cfg["unit"])
         out = []
         for i, name in enumerate(CLASSES, 1):
             m = (c == i) & (g >= cutoff)
