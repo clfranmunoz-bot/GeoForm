@@ -54,6 +54,7 @@ Convenciones: coordenadas del motor con **z = profundidad = −elevación**; en 
 - 2026-10-26: conectada la simulación SGS (reescrita: la anterior no era secuencial ni normalizaba la meseta) y el re-bloqueo SMU a Project, GUI y escena.
 - 2026-10-26: la ventana no cabía en pantalla (mínimo 1925 px por la barra del Perfil 2D y tarjetas KPI) → barra en dos filas y textos con salto de línea; mínimo 1273 px. Secciones 3D y 2D se veían escalonadas (capa por vóxel bajo las caras) → corte exacto por polígonos: cada unidad se recorta contra las demás por la diferencia de campos. Commit ac74cdb.
 - 2026-10-26: exportación STL y PLY, método vecino más cercano, drift (lineal/cuadrático) y anisotropía en los RBF del modelo geológico; Exportar ya no falla sin pyarrow. App reconstruida y alias «GeoForm» creado en el escritorio. Commit dd38219 (subido a GitHub).
+- 2026-12-04: plan de mejoras para un instalable Windows en `docs/PLAN_MEJORAS_WINDOWS.md` (el `.spec` quedó solo para macOS desde 91b78c7; faltan log de errores y separar datos de usuario). Comprobado que un clon limpio de GitHub instala y pasa todas las pruebas.
 
 ## Comparación con Leapfrog Geo (estado al 2026-10-26)
 Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cálculos, salidas, Central/Evo).
