@@ -55,6 +55,7 @@ Convenciones: coordenadas del motor con **z = profundidad = −elevación**; en 
 - 2026-10-26: la ventana no cabía en pantalla (mínimo 1925 px por la barra del Perfil 2D y tarjetas KPI) → barra en dos filas y textos con salto de línea; mínimo 1273 px. Secciones 3D y 2D se veían escalonadas (capa por vóxel bajo las caras) → corte exacto por polígonos: cada unidad se recorta contra las demás por la diferencia de campos. Commit ac74cdb.
 - 2026-10-26: exportación STL y PLY, método vecino más cercano, drift (lineal/cuadrático) y anisotropía en los RBF del modelo geológico; Exportar ya no falla sin pyarrow. App reconstruida y alias «GeoForm» creado en el escritorio. Commit dd38219 (subido a GitHub).
 - 2026-12-04: plan de mejoras para un instalable Windows en `docs/PLAN_MEJORAS_WINDOWS.md` (el `.spec` quedó solo para macOS desde 91b78c7; faltan log de errores y separar datos de usuario). Comprobado que un clon limpio de GitHub instala y pasa todas las pruebas.
+- 2026-12-04: corregidos errores de cálculo (Q1, Q2 del plan y metal por unidad). Covarianza del kriging = meseta − variograma en los 4 modelos (el esférico usaba h² en vez de h³); `kriging_kwargs` pasa `model_type` y ya no aplica la anisotropía dos veces. Clasificación: varianza de kriging real (antes 0 en todo), cuenta sondajes distintos (pasa `hole_ids`) y meseta de respaldo = varianza de leyes. Metal contenido con un solo factor por unidad (`metal_factor`: %, g/t, ppm; otra unidad da error) en ley-tonelaje, clasificación y pit. Demo: ley-tonelaje casi igual (corte 0: 47,93 Mt a 1,051 %, metal 503.841 → 503.559 t); clasificación de 39,6 Mt Medido / 1,2 Mt Indicado / 0 Inferido a 4,3 / 35,0 / 1,6 Mt; pit 40,8 Mt a 1,24 %, valor US$ 2.624 → 2.622 M.
 
 ## Comparación con Leapfrog Geo (estado al 2026-10-26)
 Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cálculos, salidas, Central/Evo).
@@ -79,6 +80,7 @@ Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cá
 - [ ] Actualización incremental (caché de campos por unidad; hoy se recalcula todo).
 - [ ] Bordes exteriores del bloque modelado se ven redondeados (suavizado Taubin de la malla).
 - [ ] Kriging simple y universal.
+- [ ] Kriging con variograma anidado: `kriging_kwargs` usa solo la primera estructura (pasar `vario.cov`, ver R2/Q1 del plan).
 ### Esfuerzo alto (solo si hace falta)
 - [ ] FastRBF real (descomposición de dominio + FGMRES, >1 M puntos).
 - [ ] Lenguaje de cálculos tipo Leapfrog (`if`, `[x]`, `inside()`, `distance_to()`).

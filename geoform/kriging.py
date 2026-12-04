@@ -32,25 +32,21 @@ def _transform_aniso(xyz, rotation_matrix=None, aniso_ratios=None):
 
 
 def _cov_model(h, model_type, nugget, sill, range_):
-    """Covarianza para diferentes modelos de variograma."""
+    """Covarianza C(h) = sill - gamma(h), con gamma los modelos de estimation.py
+    (spherical, exponential, gaussian, hole_effect); C(0) = sill, C -> 0 lejos.
+    Fórmulas repetidas aquí: estimation importa kriging (import circular)."""
     h = np.asarray(h, float)
-    c = np.zeros_like(h)
-    
+    r = h / range_
     if model_type == "exponential":
-        # C(h) = sill - nugget * (h>0) - sill * (1 - exp(-3h/range))
-        c = sill - nugget * (h > 0) - sill * (1 - np.exp(-3 * h / range_))
+        f = 1 - np.exp(-3 * r)
     elif model_type == "gaussian":
-        # C(h) = sill - nugget * (h>0) - sill * (1 - exp(-3(h/range)^2))
-        c = sill - nugget * (h > 0) - sill * (1 - np.exp(-3 * (h / range_)**2))
-    elif model_type == "hole_effect":
-        # Efecto hoyo: esférico + oscilación
-        r = np.clip(h / range_, 0, 1)
-        spherical_part = np.where((h > 0) & (h < range_), 1.5 * r - 0.5 * r**3, 0)
-        osc = 0.1 * np.sin(2 * np.pi * h / range_) * np.exp(-h / range_)
-        c = sill - nugget * (h > 0) - sill * (spherical_part + osc)
-    else:  # spherical
-        m = (h > 0) & (h < range_)
-        c[m] = (sill - nugget) * (1 - 1.5 * (h[m] / range_) + 0.5 * (h[m] / range_) ** 2)
+        f = 1 - np.exp(-3 * r ** 2)
+    else:  # spherical y la parte esférica del efecto hoyo
+        rc = np.clip(r, 0, 1)
+        f = 1.5 * rc - 0.5 * rc ** 3
+    c = (sill - nugget) * (1 - f)
+    if model_type == "hole_effect":
+        c = c - 0.1 * sill * np.sin(2 * np.pi * r) * np.exp(-r)
     c[h == 0] = sill
     return c
 
@@ -134,7 +130,7 @@ def ordinary_kriging_3d_variance(xyz, values, targets, range_=None, n_neighbors=
         est = idw(xyz, values, targets)
         return est, np.full(len(targets), np.var(values))
     S = float(np.var(values)) if sill is None else float(sill)
-    if np.var(values) < 1e-12:
+    if S < 1e-12:  # la varianza de kriging depende de la meseta, no de los valores
         return np.full(len(targets), values.mean()), np.zeros(len(targets))
     r = range_ if range_ is not None else 0.4 * float(np.ptp(xyz, axis=0).max())
     if r <= 0:
@@ -196,7 +192,19 @@ def demo():
     assert np.allclose(est3, vals3[:5], atol=0.5), (est3, vals3[:5])
     assert np.isfinite(est3).all()
 
-    print("kriging: OK (IDW constante + lineal + kriging ordinario 3D local)")
+    # covarianza = meseta - variograma de estimation.py, en h = 0, a/2, a, 1.5a; ~0 lejos
+    from geoform import estimation
+    nug, sill, a = 0.1, 1.0, 200.0
+    hs = np.array([0.0, 50.0, a / 2, 150.0, a, 1.5 * a])
+    for name in ("spherical", "exponential", "gaussian", "hole_effect"):
+        gamma = getattr(estimation, name)(hs, nug, sill, a)
+        assert np.allclose(_cov_model(hs, name, nug, sill, a), sill - gamma, atol=1e-12), name
+        assert abs(_cov_model(np.array([20 * a]), name, nug, sill, a)[0]) < 1e-6, name
+    # varianza de kriging con valores constantes y meseta dada: > 0 lejos de las muestras
+    _, v = ordinary_kriging_3d_variance(pts3, np.zeros(len(pts3)), np.array([[500.0, 500, 500]]), sill=1.0)
+    assert v[0] > 0.5, v
+
+    print("kriging: OK (IDW constante + lineal + kriging ordinario 3D local + covarianzas)")
 
 
 if __name__ == "__main__":

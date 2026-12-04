@@ -223,8 +223,8 @@ class Variogram:
 
     def kriging_kwargs(self):
         """Parámetros para kriging: usa la estructura principal con anisotropía 3D."""
-        return dict(range_=self.range_major, nugget=self.nugget, 
-                   sill=self.sill, aniso=self.aniso_3d,
+        # sin aniso=: rotation_matrix + aniso_ratios ya llevan al espacio donde se ajustó el variograma
+        return dict(range_=self.range_major, nugget=self.nugget, sill=self.sill, model_type=self.model_type,
                    rotation_matrix=self.rotation_matrix, aniso_ratios=self.aniso_ratios)
 
     def cov(self, h):
@@ -245,9 +245,10 @@ class Variogram:
                 f"major={self.range_major:.0f} m, ratios={self.aniso_ratios}")
 
 
-def domain_block_model(model, domain, xyz, vals, block=(10.0, 10.0, 10.0), vario=None, method="kriging"):
+def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10.0), vario=None, method="kriging"):
     """Bloques regulares dentro del sólido `domain` del GeoModel, estimados con
-    los compósitos del dominio. -> pv.ImageData con cell_data 'grade' (NaN fuera)."""
+    los compósitos del dominio (hole_ids: sondaje de cada compósito, para clasificar).
+    -> pv.ImageData con cell_data 'grade' (NaN fuera)."""
     import pyvista as pv
 
     from .kriging import idw
@@ -271,13 +272,14 @@ def domain_block_model(model, domain, xyz, vals, block=(10.0, 10.0, 10.0), vario
         grade[mask] = idw(xyz, vals, centers[mask], n_neighbors=12)
     vox.cell_data["grade"] = grade
     vox.cell_data["domain"] = mask.astype(np.uint8)
-    vox.cell_data["class"] = classify(xyz, centers, mask, vario, n=3, n_holes=5, k=3)
+    vox.cell_data["class"] = classify(xyz, vals, hole_ids, centers, mask, vario, n=3, n_holes=5, k=3)
     return vox
 
 
-def classify(xyz, centers, mask, vario, n=3, n_holes=None, k=3):
+def classify(xyz, vals, hole_ids, centers, mask, vario, n=3, n_holes=None, k=3):
     """Clasificación JORC-style: combina criterios geométricos + varianza de kriging + nº de sondajes.
-    
+
+    vals/hole_ids: ley y sondaje de cada compósito de xyz.
     Devuelve array uint8: 0=fuera, 1=Medido, 2=Indicado, 3=Inferido.
     
     Criterios (tipo JORC/NI 43-101 simplificados):
@@ -290,7 +292,7 @@ def classify(xyz, centers, mask, vario, n=3, n_holes=None, k=3):
     from scipy.spatial.distance import cdist
     
     r = vario.range_h if vario is not None and vario.range_h else 100.0
-    sill = vario.sill if vario is not None and vario.sill else np.var(xyz[:, 0]) if len(xyz) > 0 else 1.0
+    sill = vario.sill if vario is not None and vario.sill else np.var(vals) if len(vals) > 0 else 1.0
     
     out = np.zeros(len(centers), np.uint8)
     if not mask.any():
@@ -304,18 +306,17 @@ def classify(xyz, centers, mask, vario, n=3, n_holes=None, k=3):
     # Varianza de kriging si hay variograma
     if vario is not None:
         kw = vario.kriging_kwargs()
-        _, krig_var = ordinary_kriging_3d_variance(xyz, np.zeros(len(xyz)), centers[mask], **kw)
+        _, krig_var = ordinary_kriging_3d_variance(xyz, vals, centers[mask], **kw)
         # Normalizar varianza por sill
         rel_var = krig_var / max(sill, 1e-9)
     else:
         rel_var = np.ones(np.sum(mask))
     
-    # Contar sondajes únicos en vecindario
+    # Contar sondajes distintos entre los compósitos del vecindario
     if n_holes is not None:
         _, idx = tree.query(centers[mask], k=min(n_holes * 2, len(xyz)))
-        # Para simplificar, asumimos que cada muestra tiene un hole_id asociado
-        # En la práctica se pasaría hole_ids; aquí usamos una heurística
-        n_unique = np.array([len(np.unique(idx[i])) for i in range(len(idx))])
+        hole_ids = np.asarray(hole_ids)
+        n_unique = np.array([len(np.unique(hole_ids[idx[i]])) for i in range(len(idx))])
     else:
         n_unique = np.full(np.sum(mask), 3)  # default conservador
     
@@ -439,16 +440,25 @@ def cross_validate(xyz, vals, vario=None, n=300, seed=0):
                        "RMSE": float(np.sqrt(((est - real) ** 2).mean()))}
 
 
-def grade_tonnage(grades, block_volume, density, cutoffs):
-    """Tabla [(ley de corte, toneladas, ley media, metal t)] sobre bloques estimados."""
+def metal_factor(unit):
+    """Factor de la unidad de ley a fracción en masa: metal (t) = toneladas × ley × factor."""
+    factors = {"%": 0.01, "g/t": 1e-6, "ppm": 1e-6}
+    if unit not in factors:
+        raise ValueError(f"Unidad de ley desconocida: {unit!r} (admitidas: {', '.join(factors)})")
+    return factors[unit]
+
+
+def grade_tonnage(grades, block_volume, density, cutoffs, unit):
+    """Tabla [(ley de corte, toneladas, ley media, metal t)] sobre bloques estimados (ley en `unit`)."""
     g = np.asarray(grades, float)
     g = g[np.isfinite(g)]
+    k = metal_factor(unit)
     rows = []
     for c in cutoffs:
         sel = g >= c
         tonnes = sel.sum() * block_volume * density
         mean = float(g[sel].mean()) if sel.any() else 0.0
-        rows.append((float(c), float(tonnes), mean, tonnes * mean / 100.0))
+        rows.append((float(c), float(tonnes), mean, tonnes * mean * k))
     return rows
 
 
@@ -464,9 +474,31 @@ def demo():
 
     # ley-tonelaje: corte 0 -> todos los bloques; sube la ley media al subir el corte
     g = np.array([0.1, 0.5, 1.0, np.nan])
-    t = grade_tonnage(g, 1000.0, 2.5, [0.0, 0.4])
+    t = grade_tonnage(g, 1000.0, 2.5, [0.0, 0.4], "%")
     assert t[0][1] == 3 * 2500 and abs(t[0][2] - 0.5333) < 1e-3, t
     assert t[1][1] == 2 * 2500 and t[1][2] > t[0][2], t
+    # metal: 7500 t × 0.5333 % = 40 t; 7500 t × 0.5333 g/t = 0.004 t (4 kg)
+    assert abs(t[0][3] - 40.0) < 1e-9, t
+    assert abs(grade_tonnage(g, 1000.0, 2.5, [0.0], "g/t")[0][3] - 0.004) < 1e-12
+    try:
+        metal_factor("oz/t")
+        raise AssertionError("unidad desconocida debe fallar")
+    except ValueError:
+        pass
+
+    # clasificación: 4 sondajes alrededor de A, 1 sondaje muy muestreado junto a C, B lejos
+    from types import SimpleNamespace
+    z = np.arange(0.0, 100.0, 10.0)
+    hx = [(-10, -10), (-10, 10), (10, -10), (10, 10)]
+    cx = np.column_stack([np.full(50, 200.0), np.zeros(50), np.arange(0.0, 100.0, 2.0)])  # sondaje único, cada 2 m
+    cxyz = np.vstack([np.column_stack([np.full(10, x), np.full(10, y), z]) for x, y in hx] + [cx])
+    chid = np.repeat(["H1", "H2", "H3", "H4", "H5"], [10, 10, 10, 10, 50])
+    cval = np.random.default_rng(1).normal(1.0, 1.0, len(cxyz))
+    vstub = SimpleNamespace(range_h=100.0, sill=1.0,
+                            kriging_kwargs=lambda: dict(range_=100.0, nugget=0.1, sill=1.0))
+    pts = np.array([[0.0, 0, 45], [600.0, 600, 45], [203.0, 0, 45]])  # A, B, C
+    cls = classify(cxyz, cval, chid, pts, np.ones(3, bool), vstub, n=3, n_holes=5, k=3)
+    assert list(cls) == [1, 3, 3], cls  # C: un solo sondaje -> ni Medido ni Indicado
 
     assert spherical(0, 0.1, 1, 50) == 0 and abs(spherical(80, 0.1, 1, 50) - 1) < 1e-12
 
