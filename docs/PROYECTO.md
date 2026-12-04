@@ -20,7 +20,7 @@ Modelador geológico 3D de escritorio, pensado como alternativa a **Leapfrog Geo
 - Entorno: `.venv/` (Python 3.11, creado el 2026-10-26, ignorado por git). Si falta: `python3.11 -m venv .venv && .venv/bin/pip install -e . pytest pyinstaller`.
 - Abrir la app desde código: `.venv/bin/python -m geoform` (abre el demo, un pórfido Cu sintético).
 - Reporte en consola: `.venv/bin/python -m geoform --report`.
-- Pruebas: cada módulo tiene un `demo()` con asserts → `.venv/bin/python -m geoform.<módulo>` (geomodel, estimation, project, export, kriging, pit, grade, implicit, model). No hay tests pytest; `tests/test_scenarios.py` es un script (`python -m tests.test_scenarios`).
+- Pruebas: cada módulo tiene un `demo()` con asserts → `.venv/bin/python -m geoform.<módulo>` (geomodel, estimation, project, export, kriging, pit, grade, implicit, model, section2d). No hay tests pytest; `tests/test_scenarios.py` es un script (`python -m tests.test_scenarios`).
 - GUI sin ventana (test): `--smoke-gui`. Captura 3D: `--screenshot out.png --section`.
 - **Reconstruir la app** (el acceso directo NO se actualiza solo): `.venv/bin/pyinstaller --noconfirm --clean geoform.spec` → reemplaza `dist/GeoForm.app`; el alias del escritorio sigue apuntando ahí.
 - Datos demo con verdad conocida: `geoform/synth.py` genera `geoform/data/`.
@@ -33,8 +33,8 @@ Modelador geológico 3D de escritorio, pensado como alternativa a **Leapfrog Geo
 | `estimation.py` | compósitos por dominio, variograma (anidado, anisotropía 3D), kriging de bloques (kriging / idw / nearest), clasificación, `sgs` (simulación), `regularize` (SMU), envolventes de ley, swath, validación cruzada |
 | `kriging.py` | kriging ordinario 3D local, con varianza, e IDW |
 | `pit.py` | pit óptimo exacto (clausura máxima por flujo máximo, equivalente a Lerchs-Grossmann) |
-| `scene.py` | capas 3D, slicer, `section_faces` (caras de corte) |
-| `section2d.py` | pestaña Perfil 2D (trazado de contactos, volúmenes entre superficies) |
+| `scene.py` | capas 3D, slicer, `section_plane` (plano vertical por punto + azimut), `section_faces` (caras de corte) |
+| `section2d.py` | pestaña Perfil 2D en cualquier azimut (trazado de contactos, volúmenes entre superficies) |
 | `gui.py` | ventana principal, diálogo Parámetros, pestañas Variograma / Estadística / Recursos |
 | `export.py` | DXF, OBJ, STL, PLY, TSurf, VTK; bloques CSV / Parquet (opcional) / VTK; reporte TXT |
 | `geoform.spec`, `entry_point.py`, `vtk_constants_hook.py` | empaquetado PyInstaller para macOS |
@@ -48,6 +48,7 @@ Convenciones: coordenadas del motor con **z = profundidad = −elevación**; en 
 - `simulations`: realizaciones SGS (0 = apagado, ~3 s cada una en el demo) → capa «Probabilidad SGS», tarjeta P10/P50/P90.
 - `smu`: re-bloqueo `[n,n,n]` para la curva ley-tonelaje con dilución.
 - `mesh_refinement`: 1 sin subdividir, 2 Loop, 3 Butterfly.
+- `section` (pestaña Perfil 2D, no en el diálogo): `{x, y, azimuth, width}`; punto por donde pasa el perfil (`None` = centro del modelo), rumbo de la línea en grados (90 = E-O mirando al norte, 180 = N-S mirando al este) y ancho de proyección de sondajes en m. Por defecto `{None, None, 90, 25}` = el perfil E-O central de siempre. El slicer 3D lo usa con «Sección del Perfil 2D».
 
 ## Bitácora
 - 2026-10-26: revisión completa del proyecto. Borrado código muerto (`sqlite_backend.py`, `validation.py`, FastRBF falso porque el paquete `fast-rbf` no existe, `lerchs_grossmann` duplicado, `grade_shells`, `probability_shell`, `cross_validate_detailed`, `swath_detailed`, `reblock_model`, `top_cut`, `decluster`, `infer/apply_fault_displacement`, ~700 líneas). Commit 91b78c7.
@@ -55,6 +56,7 @@ Convenciones: coordenadas del motor con **z = profundidad = −elevación**; en 
 - 2026-10-26: la ventana no cabía en pantalla (mínimo 1925 px por la barra del Perfil 2D y tarjetas KPI) → barra en dos filas y textos con salto de línea; mínimo 1273 px. Secciones 3D y 2D se veían escalonadas (capa por vóxel bajo las caras) → corte exacto por polígonos: cada unidad se recorta contra las demás por la diferencia de campos. Commit ac74cdb.
 - 2026-10-26: exportación STL y PLY, método vecino más cercano, drift (lineal/cuadrático) y anisotropía en los RBF del modelo geológico; Exportar ya no falla sin pyarrow. App reconstruida y alias «GeoForm» creado en el escritorio. Commit dd38219 (subido a GitHub).
 - 2026-12-04: plan de mejoras para un instalable Windows en `docs/PLAN_MEJORAS_WINDOWS.md` (el `.spec` quedó solo para macOS desde 91b78c7; faltan log de errores y separar datos de usuario). Comprobado que un clon limpio de GitHub instala y pasa todas las pruebas.
+- 2026-12-04: secciones en cualquier dirección: el Perfil 2D se define por punto (X, Y), azimut y ancho (E-O y N-S quedan como azimut 90 y 180) y se guarda en `cfg["section"]`; el slicer 3D suma la orientación «Sección del Perfil 2D». Reutiliza `section_faces`; nuevo `section2d.demo()` comprueba que azimut 90/180 dan las mismas caras que el corte E-O/N-S anterior y que 45° corta bien.
 
 ## Comparación con Leapfrog Geo (estado al 2026-10-26)
 Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cálculos, salidas, Central/Evo).
@@ -72,6 +74,7 @@ Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cá
 - [ ] Reporte **HTML/PDF** (matplotlib + reporte TXT ya existen).
 - [ ] Drift constante (requiere kernel lineal; TPS exige grado ≥ 1).
 - [ ] Corregir `COMPARATIVE_REPORT.md` al estado real.
+- [ ] Secciones: varias guardadas con nombre, en serie (paralelas cada N m), quebradas (fence) e inclinadas (hoy una sola, vertical).
 ### Esfuerzo medio
 - [ ] Bloques en formato Surpac/Micromine (CSV con encabezado propio); Datamine y Vulcan son binarios cerrados.
 - [ ] Fallas curvas (desde superficies digitalizadas).

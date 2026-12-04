@@ -249,7 +249,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.slice_on.toggled.connect(self._apply_slicer)
         f.addRow(self.slice_on)
         self.slice_dir = QtWidgets.QComboBox()
-        self.slice_dir.addItems(["Norte-Sur (corte en Y)", "Este-Oeste (corte en X)", "Horizontal (Z)"])
+        self.slice_dir.addItems(["Norte-Sur (corte en Y)", "Este-Oeste (corte en X)", "Horizontal (Z)",
+                                 "Sección del Perfil 2D (punto + azimut)"])
+        self.slice_dir.setToolTip("La sección del Perfil 2D admite cualquier azimut; se define en esa pestaña")
         self.slice_dir.currentIndexChanged.connect(self._apply_slicer)
         f.addRow("Orientación", self.slice_dir)
         self.slice_pos = QtWidgets.QSlider(QtCore.Qt.Horizontal, minimum=0, maximum=100, value=50)
@@ -564,12 +566,16 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.slice_on.isChecked():
             self.clip = None
         else:
-            b = np.array(self.plotter.bounds).reshape(3, 2)
-            ax = [1, 0, 2][self.slice_dir.currentIndex()]
-            o = np.zeros(3)
-            o[ax] = b[ax, 0] + (b[ax, 1] - b[ax, 0]) * self.slice_pos.value() / 100
-            n = np.zeros(3)  # se quita el lado de la cámara -> la cara de corte mira al usuario
-            n[ax] = np.sign(self.plotter.camera.position[ax] - o[ax]) or 1.0
+            if self.slice_dir.currentIndex() == 3:  # plano vertical en cualquier dirección (la posición no cuenta)
+                n, o, _ = scene.section_plane(self.project.cfg["section"], self.project.model.grid.bounds)
+                n = n * (np.sign((np.array(self.plotter.camera.position) - o) @ n) or 1.0)
+            else:
+                b = np.array(self.plotter.bounds).reshape(3, 2)
+                ax = [1, 0, 2][self.slice_dir.currentIndex()]
+                o = np.zeros(3)
+                o[ax] = b[ax, 0] + (b[ax, 1] - b[ax, 0]) * self.slice_pos.value() / 100
+                n = np.zeros(3)  # se quita el lado de la cámara -> la cara de corte mira al usuario
+                n[ax] = np.sign(self.plotter.camera.position[ax] - o[ax]) or 1.0
             if self.slice_flip.isChecked():
                 n = -n
             self.clip = (tuple(n), tuple(o))

@@ -28,6 +28,8 @@ DEFAULTS = {
     "colors": {},
     "picks": {},                   # {unidad: [[x,y,elev]]} contactos trazados en el perfil 2D
     "volumes": [],                 # [{name, top, bottom}] volúmenes entre superficies
+    "section": {"x": None, "y": None, "azimuth": 90.0, "width": 25.0},  # perfil 2D: punto (None = centro), rumbo, ancho
+
     "topcut": None,                # ley máxima de compósitos (capping); None = sin recorte
     "shells": [0.5, 1.0],          # leyes de corte de las envolventes de ley (modelo numérico)
     "pit": {},                     # parámetros económicos del pit (ver pit.DEFAULTS)

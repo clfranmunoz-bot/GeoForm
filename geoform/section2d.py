@@ -8,20 +8,24 @@ from PySide6 import QtCore, QtWidgets
 from . import scene, theme
 
 
-def section_grid(model, axis, pos, n=260):
-    """Malla (h, elev) del perfil y puntos 3D en coordenadas del motor (z = -elev).
-    axis 0 = perfil E-O (Y fijo, eje horizontal X); 1 = N-S (X fijo, eje horizontal Y)."""
+def section_grid(model, origin, along, n=260):
+    """Malla (h, elev) del perfil y puntos 3D en coordenadas del motor (z = -elev). La línea pasa por
+    `origin` (x, y) con dirección horizontal `along` (scene.section_plane); h = distancia sobre la línea
+    desde `origin`, recortada a la planta del modelo (origin debe caer dentro)."""
     lo, hi = np.array(model.grid.bounds).reshape(3, 2).T
-    h = np.linspace(lo[axis], hi[axis], n)
+    origin = np.array([*np.clip(origin[:2], lo[:2], hi[:2]), 0.0])  # redondeos de la GUI en el borde
+    with np.errstate(divide="ignore", invalid="ignore"):  # componente 0 -> ±inf: ese eje no limita
+        t = np.sort([(lo[:2] - origin[:2]) / along[:2], (hi[:2] - origin[:2]) / along[:2]], axis=0)
+    h = np.linspace(np.nanmax(t[0]), np.nanmin(t[1]), n)
     elev = np.linspace(-hi[2], -lo[2], n)
     H, E = np.meshgrid(h, elev)
-    P = np.empty((H.size, 3))
-    P[:, axis], P[:, 1 - axis], P[:, 2] = H.ravel(), pos, -E.ravel()
+    P = np.asarray(origin, float) + H.reshape(-1, 1) * np.asarray(along, float)
+    P[:, 2] = -E.ravel()
     return H, E, P
 
 
-def hole_traces(project, axis, pos, tol):
-    """[(h, elev, lith)] tramos de sondaje a menos de `tol` m del plano del perfil."""
+def hole_traces(project, origin, normal, tol):
+    """[(puntos en elevación proyectados al plano, lith)] tramos de sondaje a menos de `tol` m del plano."""
     from .model import _point_at_depth, hole_path
 
     out = []
@@ -30,9 +34,10 @@ def hole_traces(project, axis, pos, tol):
         mds, path = hole_path(x, y, z, az, dip, project.surveys.get(hid, []))
         for f, t, lith in ints:
             q = np.array([_point_at_depth(mds, path, d) for d in np.linspace(f, t, max(2, int((t - f) / 2)))])
-            near = np.abs(q[:, 1 - axis] - pos) < tol
+            d = (q - origin) @ normal  # normal horizontal: la z no cuenta
+            near = np.abs(d) < tol
             if near.any():
-                out.append((q[near, axis], -q[near, 2], lith))
+                out.append(((q[near] - np.outer(d[near], normal)) * [1, 1, -1], lith))
     return out
 
 
@@ -74,10 +79,18 @@ class SectionView(QtWidgets.QWidget):
         v.setContentsMargins(12, 8, 12, 8)
         bar = QtWidgets.QHBoxLayout()
         self.axis = QtWidgets.QComboBox()
-        self.axis.addItems(["Perfil Este-Oeste (Y fijo)", "Perfil Norte-Sur (X fijo)"])
+        self.axis.addItems(["Perfil Este-Oeste (Y fijo)", "Perfil Norte-Sur (X fijo)", "Perfil oblicuo (azimut)"])
+        self.az = QtWidgets.QDoubleSpinBox(minimum=0, maximum=360, value=90, decimals=0, suffix="°", wrapping=True)
+        self.az.setToolTip("Rumbo de la línea del perfil (90 = Este-Oeste, 180 = Norte-Sur)")
+        self.x, self.y = (QtWidgets.QDoubleSpinBox(minimum=-1e7, maximum=1e7, decimals=0, prefix=f"{c} ")
+                          for c in "XY")
+        for w in (self.az, self.x, self.y):
+            w.setKeyboardTracking(False)  # redibujar al confirmar, no en cada tecla
+        self.x.setToolTip("Punto por donde pasa el perfil")
+        self.y.setToolTip("Punto por donde pasa el perfil")
         self.pos = QtWidgets.QSlider(QtCore.Qt.Horizontal, minimum=0, maximum=100, value=50)
-        self.pos.setMinimumWidth(180)
-        self.pos_label = QtWidgets.QLabel("", objectName="Muted")
+        self.pos.setMinimumWidth(120)
+        self.pos.setToolTip("Desplaza el perfil en perpendicular a su línea")
         self.tol = QtWidgets.QDoubleSpinBox(minimum=2, maximum=200, value=25, suffix=" m", decimals=0)
         self.tol.setToolTip("Sondajes a menos de esta distancia del perfil")
         self.pick = QtWidgets.QToolButton(checkable=True, text="Trazar contacto")
@@ -88,7 +101,8 @@ class SectionView(QtWidgets.QWidget):
         undo = QtWidgets.QPushButton("Deshacer")
         clear = QtWidgets.QPushButton("Borrar trazos")
         vol = QtWidgets.QPushButton("Volumen entre superficies…", objectName="Primary")
-        for w in (self.axis, QtWidgets.QLabel("Posición"), self.pos, self.pos_label, QtWidgets.QLabel("Ancho"), self.tol):
+        for w in (self.axis, QtWidgets.QLabel("Azimut"), self.az, self.x, self.y, QtWidgets.QLabel("Posición"),
+                  self.pos, QtWidgets.QLabel("Ancho"), self.tol):
             bar.addWidget(w)
         bar.addStretch(1)
         v.addLayout(bar)
@@ -102,16 +116,19 @@ class SectionView(QtWidgets.QWidget):
 
         self.ve = QtWidgets.QDoubleSpinBox(minimum=1, maximum=5, singleStep=0.5, value=1, decimals=1, prefix="V ×")
         self.ve.setToolTip("Exageración vertical del perfil")
-        bar.insertWidget(6, self.ve)
+        bar.insertWidget(9, self.ve)
         self.view = QtInteractor(self)  # perfil renderizado con VTK (como el corte de Leapfrog)
         v.addWidget(self.view, 1)
         self.view.track_click_position(self._click, side="left")
         self.hint = QtWidgets.QLabel("", objectName="Muted", wordWrap=True)
         v.addWidget(self.hint)
 
-        self.axis.currentIndexChanged.connect(self.draw)
-        self.pos.sliderReleased.connect(self.draw)  # redibujar al soltar, no en cada paso
-        self.pos.valueChanged.connect(lambda _: None if self.pos.isSliderDown() else self.draw())
+        self.axis.currentIndexChanged.connect(self._preset)
+        self.az.valueChanged.connect(self._az_changed)
+        self.x.valueChanged.connect(self._point_changed)
+        self.y.valueChanged.connect(self._point_changed)
+        self.pos.sliderReleased.connect(self._slide)  # redibujar al soltar, no en cada paso
+        self.pos.valueChanged.connect(lambda _: None if self.pos.isSliderDown() else self._slide())
         self.tol.valueChanged.connect(self.draw)
         self.ve.valueChanged.connect(self.draw)
         undo.clicked.connect(self._undo)
@@ -124,14 +141,79 @@ class SectionView(QtWidgets.QWidget):
         p = self.win.project
         self.unit.clear()
         self.unit.addItems(p.strat[1:])
+        if p.model is not None:  # sección guardada en el proyecto (x/y None = centro del modelo)
+            sec = p.cfg["section"]
+            _n, o, _u = scene.section_plane(sec, p.model.grid.bounds)
+            lo, hi = np.array(p.model.grid.bounds).reshape(3, 2).T
+            for w, v in ((self.x, 0), (self.y, 1)):  # el punto queda dentro de la planta del modelo
+                w.blockSignals(True)
+                w.setRange(lo[v], hi[v])
+                w.setValue(o[v])
+                w.blockSignals(False)
+            for w, v in ((self.az, sec["azimuth"]), (self.tol, sec["width"])):
+                w.blockSignals(True)
+                w.setValue(v)
+                w.blockSignals(False)
+            self._az_changed(draw=False)
         self.draw()
 
     def _plane(self):
-        m = self.win.project.model
-        ax = self.axis.currentIndex()
-        lo, hi = np.array(m.grid.bounds).reshape(3, 2).T
-        pos = lo[1 - ax] + (hi[1 - ax] - lo[1 - ax]) * self.pos.value() / 100
-        return ax, pos
+        """(normal, origen, dirección) de la sección de los controles; la guarda en cfg["section"]."""
+        p = self.win.project
+        sec = {"x": self.x.value(), "y": self.y.value(), "azimuth": self.az.value(), "width": self.tol.value()}
+        p.cfg["section"] = sec
+        return scene.section_plane(sec, p.model.grid.bounds)
+
+    def _preset(self, i):
+        if i < 2:  # E-O y N-S son azimut 90 y 180 (mismo lado de cámara que antes: sur / oeste)
+            self.az.blockSignals(True)
+            self.az.setValue((90, 180)[i])
+            self.az.blockSignals(False)
+            self._sync_slider()
+        self.draw()
+
+    def _az_changed(self, _v=None, draw=True):
+        self.axis.blockSignals(True)
+        self.axis.setCurrentIndex({90: 0, 180: 1}.get(round(self.az.value()) % 360, 2))
+        self.axis.blockSignals(False)
+        self._sync_slider()
+        if draw:
+            self.draw()
+
+    def _point_changed(self, _v=None):
+        self._sync_slider()
+        self.draw()
+
+    def _offset_range(self):
+        """Centro de la planta y desplazamiento máximo en perpendicular a la línea."""
+        b = np.array(self.win.project.model.grid.bounds).reshape(3, 2)
+        n = self._plane()[0]
+        c = np.array([*b[:2].mean(axis=1), 0.0])
+        return n, c, abs(n[0]) * np.ptp(b[0]) / 2 + abs(n[1]) * np.ptp(b[1]) / 2
+
+    def _sync_slider(self):
+        p = self.win.project
+        if p is None or p.model is None:
+            return
+        n, c, half = self._offset_range()
+        d = (np.array([self.x.value(), self.y.value(), 0.0]) - c) @ n
+        self.pos.blockSignals(True)
+        self.pos.setValue(int(round(50 * (1 + d / half))))
+        self.pos.blockSignals(False)
+
+    def _slide(self):
+        """Mueve el punto en perpendicular a la línea: 0 = un borde de la planta, 50 = centro, 100 = el otro."""
+        p = self.win.project
+        if p is None or p.model is None:
+            return
+        n, c, half = self._offset_range()
+        o = np.array([self.x.value(), self.y.value(), 0.0])
+        q = o + ((c - o) @ n + (self.pos.value() / 50 - 1) * half) * n
+        for w, v in ((self.x, q[0]), (self.y, q[1])):
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
+        self.draw()
 
     def draw(self, keep_camera=False):
         """Corte ortogonal con VTK: caras de cada unidad, contactos finos, topografía, falla,
@@ -141,11 +223,8 @@ class SectionView(QtWidgets.QWidget):
         p = self.win.project
         if p is None or p.model is None:
             return
-        m, (ax_i, pos) = p.model, self._plane()
-        self.pos_label.setText(f"{'Y' if ax_i == 0 else 'X'} = {pos:,.0f}")
-        normal = (0.0, 1.0, 0.0) if ax_i == 0 else (1.0, 0.0, 0.0)
-        origin = (0.0, pos, 0.0) if ax_i == 0 else (pos, 0.0, 0.0)
-        toward = -1.0  # la cámara mira desde el lado negativo (sur / oeste)
+        m, (normal, origin, along) = p.model, self._plane()
+        toward = -1.0  # la cámara mira hacia +normal, desde el lado negativo (sur en E-O / oeste en N-S)
         off = np.array(normal) * toward  # desplaza líneas hacia la cámara: siempre sobre las caras
         cam = self.view.camera_position if keep_camera and self.view.renderer.actors else None
         pl = self.view
@@ -175,10 +254,8 @@ class SectionView(QtWidgets.QWidget):
                 pl.add_mesh(tr.translate(off, inplace=False), color="#fbbf24", line_width=2.0)
         # sondajes a menos de `ancho` del plano, proyectados sobre él
         pts, cols = [], []
-        for h, e, lith in hole_traces(p, ax_i, pos, self.tol.value()):
-            P3 = np.zeros((len(h), 3))
-            P3[:, ax_i], P3[:, 1 - ax_i], P3[:, 2] = h, pos, e
-            P3 += off * 2
+        for P3, lith in hole_traces(p, origin, normal, self.tol.value()):
+            P3 = P3 + off * 2
             pl.add_mesh(pv.lines_from_points(P3), color="#e2e8f0", line_width=1.6, opacity=0.9)
             pts += [P3[0], P3[-1]]
             cols += [scene.unit_color(p, lith) if lith in p.units else "#8b98a8"] * 2
@@ -188,57 +265,55 @@ class SectionView(QtWidgets.QWidget):
             pl.add_mesh(cp, scalars="rgb", rgb=True, point_size=7, render_points_as_spheres=True)
         for unit, q in p.cfg["picks"].items():
             q = np.asarray(q, float).reshape(-1, 3)
-            q = q[np.abs(q[:, 1 - ax_i] - pos) < self.tol.value()]
+            q = q[np.abs((q - origin) @ normal) < self.tol.value()]
             if len(q) and unit in p.units:
                 pl.add_mesh(pv.PolyData(q + off * 3), color=scene.unit_color(p, unit), point_size=13,
                             render_points_as_spheres=True)
         # rótulos en el punto más interior de cada unidad
-        H, E, P = section_grid(m, ax_i, pos, n=160)
+        H, E, P = section_grid(m, origin, along, n=160)
         lab_pts, labs = [], []
         for u in p.units:
             f = m.field_at(m.solids[u], P)
             if (f > 0).sum() > 25:
                 k = int(np.argmax(f))
-                q = np.zeros(3)
-                q[ax_i], q[1 - ax_i], q[2] = H.flat[k], pos, E.flat[k]
-                lab_pts.append(q + off * 4)
+                lab_pts.append(P[k] * [1, 1, -1] + off * 4)
                 labs.append(u)
         if labs:
             pl.add_point_labels(np.array(lab_pts), labs, font_size=13, text_color="white", bold=True,
                                 shape=None, show_points=False, always_visible=True, font_family="arial",
                                 shadow=True)
-        b = np.array(m.grid.bounds).reshape(3, 2)
         top = float(E[m.field_at(m.surfaces["Topografía"], P).reshape(H.shape) > 0].max())
-        a0, a1 = b[ax_i]
-        frame = np.zeros((5, 3))
-        frame[:, ax_i] = [a0, a1, a1, a0, a0]
-        frame[:, 1 - ax_i] = pos
+        ends = P[[0, H.shape[1] - 1]] * [1, 1, 0]  # extremos de la línea en planta
+        frame = ends[[0, 1, 1, 0, 0]]
         frame[:, 2] = [E.min(), E.min(), top, top, E.min()]
         pl.add_mesh(pv.lines_from_points(frame + off * 2), color="#d946ef", line_width=1.6)
         pl.set_scale(zscale=self.ve.value())
         pl.enable_parallel_projection()
         pl.enable_anti_aliasing("fxaa")
-        pl.add_text(f"{self.axis.currentText().split(' (')[0]}  ·  {self.pos_label.text()}  ·  ancho "
-                    f"{self.tol.value():.0f} m  ·  V ×{self.ve.value():g}", position="upper_left", font_size=8,
-                    color="#e2e8f0", font="arial")
+        pl.add_text(f"{self.axis.currentText().split(' (')[0]}  ·  X {self.x.value():,.0f}  Y {self.y.value():,.0f}  ·  "
+                    f"azimut {self.az.value():.0f}°  ·  ancho {self.tol.value():.0f} m  ·  V ×{self.ve.value():g}",
+                    position="upper_left", font_size=8, color="#e2e8f0", font="arial")
         if cam:
             pl.camera_position = cam
         else:
-            c = np.zeros(3)
-            c[ax_i], c[1 - ax_i], c[2] = (a0 + a1) / 2, pos, (E.min() + top) / 2 * self.ve.value()
+            c = ends.mean(axis=0)
+            c[2] = (E.min() + top) / 2 * self.ve.value()
             pl.camera.focal_point = c
             pl.camera.position = c + np.array(normal) * toward * 5000
             pl.camera.up = (0, 0, 1)
             pl.reset_camera()
             wpx, hpx = max(self.view.width(), 1), max(self.view.height(), 1)
             half_h = (top - E.min()) * self.ve.value() / 2
-            half_w = (a1 - a0) / 2
+            half_w = np.ptp(H) / 2
             pl.camera.parallel_scale = 1.15 * max(half_h, half_w * hpx / wpx)  # la sección llena la vista
         pl.render()
         n = sum(len(v) for v in p.cfg["picks"].values())
         self.hint.setText(f"Rueda = zoom · clic derecho/medio = desplazar · blanco = topografía · rosa = falla · "
                           f"ámbar = volúmenes · magenta = límite del modelo · {n} puntos trazados. "
                           f"«Trazar contacto» + clic; F5 recalcula.")
+        w = self.win
+        if w.slice_on.isChecked() and w.slice_dir.currentIndex() == 3:  # el corte 3D sigue a este perfil
+            w._apply_slicer()
 
     # -- edición --------------------------------------------------------------------
     def _click(self, xyz):
@@ -246,10 +321,10 @@ class SectionView(QtWidgets.QWidget):
         p = self.win.project
         if not self.pick.isChecked() or not self.unit.currentText() or p is None or p.model is None:
             return
-        ax_i, pos = self._plane()
-        q = list(map(float, xyz))
+        normal, origin, _ = self._plane()
+        q = np.array(xyz, float)
         q[2] /= self.ve.value()  # deshace la exageración vertical
-        q[1 - ax_i] = pos
+        q = (q - ((q - origin) @ normal) * normal).tolist()  # al plano del perfil
         unit = self.unit.currentText()
         p.cfg["picks"].setdefault(unit, []).append([round(v, 2) for v in q])
         self._history.append(unit)
@@ -279,3 +354,40 @@ class SectionView(QtWidgets.QWidget):
             p.cfg["volumes"] = vols + [d.value()]
             self.win.log(f"Volumen {d.value()['name']}: {d.value()['top']} → {d.value()['bottom']}")
             self.win.rebuild()
+
+
+def demo():
+    """Sección oblicua: azimut 90 = E-O de siempre, 180 = N-S, 45 corta y tiene caras."""
+    from .project import Project, demo_project
+
+    assert Project(None).cfg["section"] == {"x": None, "y": None, "azimuth": 90.0, "width": 25.0}  # .geoform antiguos
+    p = demo_project().load()
+    p.cfg["cell"] = 15.0
+    p.log = lambda *_: None
+    p.build(estimate=False)
+    b = p.model.grid.bounds
+    lo, hi = np.array(b).reshape(3, 2).T
+    y = (lo[1] + hi[1]) / 2 + 37.0
+    for az, old_n, old_o in ((90, (0, 1, 0), (0, y, 0)), (180, (1, 0, 0), (lo[0] + 81.0, 0, 0))):
+        n, o, u = scene.section_plane({"x": old_o[0] or None, "y": old_o[1] or None, "azimuth": az}, b)
+        old, new = scene.section_faces(p, old_n, old_o), scene.section_faces(p, n, o)
+        assert old and [k for k, _ in old] == [k for k, _ in new], (az, old, new)
+        assert all(f.n_points == g.n_points and np.allclose(f.points, g.points) for (_, f), (_, g) in zip(old, new)), az
+        H, E, P = section_grid(p.model, o, u)
+        ax = 0 if az == 90 else 1  # eje horizontal del perfil antiguo
+        assert np.isclose(P[:, ax].min(), lo[ax]) and np.isclose(P[:, ax].max(), hi[ax]), az
+        assert np.allclose(P[:, 1 - ax], old_o[1 - ax]), az
+        assert hole_traces(p, o, n, 25.0), az
+    n, o, u = scene.section_plane({"x": None, "y": None, "azimuth": 45.0}, b)
+    faces = scene.section_faces(p, n, o)
+    assert faces and sum(f.area for _, f in faces) > 0, faces
+    assert all(np.abs((f.points - o) @ n).max() < 1e-6 for _, f in faces)  # las caras están en el plano
+    H, E, P = section_grid(p.model, o, u)
+    assert np.allclose((P - o)[:, :2] @ n[:2], 0) and np.ptp(H) > 0
+    tr = hole_traces(p, o, n, 25.0)
+    assert tr and all(np.abs((q - o) @ n).max() < 1e-6 for q, _ in tr)
+    print(f"section2d: OK  caras a 45°: {len(faces)} unidades, {len(tr)} tramos de sondaje")
+
+
+if __name__ == "__main__":
+    demo()
