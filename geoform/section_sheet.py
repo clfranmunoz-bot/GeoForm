@@ -15,7 +15,7 @@ from matplotlib.ticker import MultipleLocator
 
 from . import scene
 from .model import hole_path
-from .section2d import hole_traces, section_grid
+from .section2d import _chord, hole_traces, section_grid
 
 PAGE = (297.0, 210.0)          # A4 apaisado (mm)
 MARGIN = 8.0                   # marco de la lámina (mm)
@@ -51,6 +51,45 @@ def _rumbo(az):
 def _fit(s, k):
     s = str(s)
     return s if len(s) <= k else s[:k - 1] + "…"
+
+
+def _ends(sec, bounds):
+    """Extremos (x, y) de la línea de una sección dentro de la planta, como los toma section_grid."""
+    _n, o, along = scene.section_plane(sec, bounds)
+    lo, hi = np.array(bounds).reshape(3, 2).T
+    o = np.array([*np.clip(o[:2], lo[:2], hi[:2]), 0.0])
+    return [(o + t * along)[:2] for t in _chord(o, along, lo, hi)]
+
+
+def _locator(p, sec, ax):
+    """Plano de ubicación en planta (norte arriba, 1:1): extensión del modelo, collares, la traza de esta
+    sección con sus extremos A y A' y, en gris fino, las demás secciones guardadas."""
+    b = p.model.grid.bounds
+    lo, hi = np.array(b).reshape(3, 2).T
+    pad = 0.14 * max(hi[:2] - lo[:2])  # margen para los rótulos A y A'
+    ax.set_xlim(lo[0] - pad, hi[0] + pad)
+    ax.set_ylim(lo[1] - pad, hi[1] + pad)
+    ax.set_aspect("equal")
+    ax.set_anchor("NW")
+    ax.add_patch(Rectangle(lo[:2], *(hi[:2] - lo[:2]), fill=False, edgecolor=INK, lw=0.6))
+    c = np.array([v[:2] for v in p.collars.values()], float).reshape(-1, 2)
+    ax.plot(c[:, 0], c[:, 1], ".", ms=1.6, color=MUTED, gid="collares")
+    for s in p.cfg["sections"]:
+        if s != sec:
+            ax.plot(*np.transpose(_ends(s, b)), color="#9e9e9e", lw=0.4, gid="contexto")
+    e = _ends(sec, b)
+    ax.plot(*np.transpose(e), color=INK, lw=1.4, solid_capstyle="butt", gid="traza")
+    u = (e[1] - e[0]) / max(np.linalg.norm(e[1] - e[0]), 1e-9)
+    for pt, k, lab in ((e[0], -1, "A"), (e[1], 1, "A'")):  # rótulo por fuera del extremo
+        ax.annotate(lab, pt, xytext=k * 6 * u, textcoords="offset points", ha="center", va="center",
+                    fontsize=7, fontweight="bold")
+    ax.set_xticks([lo[0], hi[0]], [_n(lo[0]), _n(hi[0])])
+    ax.set_yticks([lo[1], hi[1]], [_n(lo[1]), _n(hi[1])], rotation=90, va="center")
+    ax.tick_params(labelsize=5.5, length=1.5, pad=1.5, left=False, labelleft=False, right=True, labelright=True)
+    ax.annotate("", (1.2, 0.98), xytext=(1.2, 0.7), xycoords="axes fraction",
+                arrowprops=dict(arrowstyle="-|>", color=INK, lw=0.8))
+    ax.text(1.2, 1.0, "N", transform=ax.transAxes, ha="center", va="bottom", fontsize=8, fontweight="bold")
+    ax.set_title("Ubicación en planta", loc="left", fontsize=8, fontweight="bold", pad=4)
 
 
 def section_sheet(project, sec, page=None, n=400):
@@ -145,7 +184,7 @@ def _sheet(p, sec, page, n):
     ax.set_ylabel("Cota (m)", fontsize=8)
     a = float(sec["azimuth"])
     for xa, ha, bearing, pt in ((0, "left", a + 180, x0), (1, "right", a, x0 + along * dx)):
-        ax.annotate(_rumbo(bearing), (xa, 1), xycoords="axes fraction", xytext=(0, 11), textcoords="offset points",
+        ax.annotate(f"A  {_rumbo(bearing)}" if xa == 0 else f"{_rumbo(bearing)}  A'", (xa, 1), xycoords="axes fraction", xytext=(0, 11), textcoords="offset points",
                     ha=ha, va="bottom", fontsize=12, fontweight="bold")
         ax.annotate(f"X {_n(pt[0])} · Y {_n(pt[1])}", (xa, 1), xycoords="axes fraction", xytext=(0, 3),
                     textcoords="offset points", ha=ha, va="bottom", fontsize=6.5, color=MUTED)
@@ -155,8 +194,8 @@ def _sheet(p, sec, page, n):
     fig.text(cx / W, 196 / Hp, _fit(name, 19), fontsize=13, fontweight="bold", va="top")
     fig.text(cx / W, 189 / Hp, _fit(p.cfg["name"], 36), fontsize=8, color=MUTED, va="top")
     leg = fig.legend([Patch(facecolor=scene.unit_color(p, u), edgecolor=INK, lw=0.4) for u in present], present,
-                     loc="upper left", bbox_to_anchor=(cx / W, 180 / Hp), title="Unidades", alignment="left",
-                     ncols=1 if len(present) <= 12 else 2, frameon=False, fontsize=7.5, title_fontsize=8,
+                     loc="upper left", bbox_to_anchor=(cx / W, 132 / Hp), title="Unidades", alignment="left",
+                     ncols=1 if len(present) <= 4 else 2, frameon=False, fontsize=7.5, title_fontsize=8,
                      handlelength=2.2, handleheight=1.2, borderaxespad=0, borderpad=0)
     leg.get_title().set_fontweight("bold")
     sl = fig.legend(handles=sym, loc="lower left", bbox_to_anchor=(cx / W, 82 / Hp), title="Símbolos",
@@ -200,6 +239,7 @@ def _sheet(p, sec, page, n):
     fig.add_artist(Line2D([COLUMN / W] * 2, [MARGIN / Hp, 1 - MARGIN / Hp], transform=fig.transFigure, lw=0.6, color=INK))
     fig.add_artist(Line2D([COLUMN / W, 1 - MARGIN / W], [(MARGIN + 5.2 * nr) / Hp] * 2, transform=fig.transFigure,
                           lw=0.9, color=INK))
+    _locator(p, sec, fig.add_axes(box(cx, 140, 40, 40)))  # fig.axes[3]: debajo del título, sobre la leyenda
     return fig
 
 
@@ -284,6 +324,33 @@ def demo():
             data = fh.read()
         assert data.startswith(b"%PDF") and len(data) > 20_000, len(data)
         assert len(re.findall(rb"/Type\s*/Page\b", data)) == 3
+    # plano de ubicación: 1:1, traza exacta entre los extremos de _chord, 1 resaltada + 2 de contexto,
+    # sin montarse con las leyendas ni salir de la columna
+    p.cfg["sections"] = secs
+    lo, hi = np.array(b).reshape(3, 2).T
+    for sec in secs:
+        fig = section_sheet(p, sec)
+        loc = fig.axes[3]
+        # margen de 0,14 × el lado mayor de la planta (no depende de lo grandes que sean las coordenadas)
+        lim = np.diff([loc.get_xlim(), loc.get_ylim()]).ravel()
+        assert loc.get_aspect() == 1.0 and np.allclose(lim, hi[:2] - lo[:2] + 0.28 * max(hi[:2] - lo[:2])), lim
+        tr = [ln for ln in loc.lines if ln.get_gid() == "traza"]
+        assert len(tr) == 1 and len([ln for ln in loc.lines if ln.get_gid() == "contexto"]) == 2
+        _n, o, along = scene.section_plane(sec, b)
+        t0, t1 = _chord(o, along, lo, hi)
+        assert np.allclose(tr[0].get_xydata(), [(o + t0 * along)[:2], (o + t1 * along)[:2]], rtol=0, atol=1e-9)
+        assert len(loc.get_xticks()) == 2 and len(loc.get_yticks()) == 2
+        fig.draw_without_rendering()
+        boxes = [fig.legends[0].get_window_extent(), fig.legends[1].get_window_extent(), loc.get_tightbbox(),
+                 fig.axes[0].get_tightbbox(), fig.axes[1].get_tightbbox()]
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                assert not boxes[i].overlaps(boxes[j]), (sec["name"], i, j)
+        assert loc.get_tightbbox().x0 > COLUMN / 25.4 * fig.dpi and loc.get_tightbbox().y0 > fig.axes[2].get_tightbbox().y1
+    with tempfile.TemporaryDirectory() as tmp:
+        assert export_sections_pdf(p, secs, os.path.join(tmp, "s.pdf")) == 3
+        with open(os.path.join(tmp, "s.pdf"), "rb") as fh:
+            assert fh.read(4) == b"%PDF"
     print(f"section_sheet: OK  3 láminas, {units}, PDF de {len(data) / 1024:.0f} kB")
 
 
