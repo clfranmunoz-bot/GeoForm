@@ -226,8 +226,7 @@ class MainWindow(QtWidgets.QMainWindow):
             b.setIcon(theme.icon(ic, theme.HEADER_TEXT2))
             b.setText(text)
             b.setToolTip(f"Vista {text}")
-            b.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-            b.clicked.connect(lambda _=False, v=view: self.set_view(v))
+            b.clicked.connect(lambda _=False, v=view: self.set_view(v))  # solo icono: «Recalcular» debe caber
             h.addWidget(b)
         tb.addWidget(seg)
         tb.addWidget(spacer(14))
