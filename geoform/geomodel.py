@@ -95,13 +95,17 @@ class GeoModel:
 
     def __init__(self, collars, surveys, intervals, strat, intrusions=(), faults=(), dem=None, cell=10.0,
                  picks=None, volumes=(), veins=(), mesh_refinement=1,
-                 drift="linear", anisotropy=None):
+                 drift="linear", anisotropy=None, contacts=None):
         """picks: {unidad: [[x, y, elev], ...]} contactos trazados a mano para el techo de la unidad.
         volumes: [{name, top, bottom}] volúmenes entre dos superficies (nombres de self.surfaces).
         mesh_refinement: 1 = sin subdividir (rápido), 2 = Loop, 3 = Butterfly (suaviza contactos voxel).
         drift: "linear" | "quadratic" (tendencia de los RBF de contactos, intrusivos y vetas).
         anisotropy: {bearing, plunge, ratios} para intrusivos (3D) y contactos (rumbo y razón en planta).
+        contacts: {unidad de strat: "deposit" | "erosion"} tipo de la BASE de la unidad (falta = deposit).
+        Depósito: se acomoda sobre lo existente (el contacto no corta a las unidades más antiguas).
+        Erosión (discordancia): las unidades más antiguas quedan truncadas bajo esa base.
         """
+        self.contacts = contacts or {}
         self.collars, self.surveys, self.intervals = collars, surveys, intervals
         self.picks, self.custom_volumes = picks or {}, list(volumes)
         self.veins = [v for v in veins if v not in strat and v not in intrusions]
@@ -274,6 +278,8 @@ class GeoModel:
         tops = [None] + [[f(P) for f in self._contact_field(k, blocks, T)] for k in range(1, len(self.strat))]
 
         solids, raw = {}, {}  # raw: campo por bloque sin la falla (la malla se corta exacto en el plano)
+        # base de una unidad erosiva = techo de la siguiente (tops[i + 1], >0 debajo)
+        erosive = [i for i, u in enumerate(self.strat[:-1]) if self.contacts.get(u) == "erosion"]
         for k, u in enumerate(self.strat):
             per_block = []
             for b, side in enumerate(sides):
@@ -282,6 +288,9 @@ class GeoModel:
                     s = np.minimum(s, tops[k][b])
                 if k + 1 < len(self.strat):
                     s = np.minimum(s, -tops[k + 1][b])
+                for i in erosive:
+                    if i + 1 < k:  # más antigua que la que sigue a la erosiva: truncada bajo la discordancia
+                        s = np.minimum(s, tops[i + 1][b])
                 per_block.append(s)
             raw[u] = per_block
             solids[u] = np.max([np.minimum(s, side) for s, side in zip(per_block, sides)], axis=0)
@@ -477,8 +486,31 @@ def demo():
                   drift="quadratic", anisotropy={"bearing": 30, "plunge": 0, "ratios": [1.5, 1, 1]}).build()
     acc3 = float((np.array(m3.units)[m3.label_at(p_m)] == truth[ok]).mean())
     assert acc3 > 0.8, acc3
+    # discordancia: B con base horizontal a 60 m sobre C/D inclinadas (contacto C/D: z = -40 + 0.5 x).
+    # Al oeste (x < 200) los sondajes son cortos (solo B) y el contacto C/D se extrapola por encima de 60 m.
+    col, sur, itv = {}, {}, {}
+    for x in np.arange(0.0, 401.0, 50.0):
+        for y in np.arange(0.0, 401.0, 50.0):
+            h, zcd = f"U{x:.0f}_{y:.0f}", -40 + 0.5 * x
+            col[h] = (x, y, 0.0, 0.0, -90.0)
+            if zcd <= 60:
+                sur[h], itv[h] = [(55.0, 0.0, -90.0)], [(0.0, 55.0, "B")]
+            else:
+                sur[h], itv[h] = [(250.0, 0.0, -90.0)], [(0.0, 60.0, "B"), (60.0, zcd, "C"), (zcd, 250.0, "D")]
+    out = {}
+    for kind in ("erosion", "deposit"):
+        mu = GeoModel(col, sur, itv, ["B", "C", "D"], cell=10.0, contacts={"B": kind}).build()
+        P = np.asarray(mu.grid.points)
+        sub = mu.labels >= 0
+        above = sub & (mu.surfaces["Techo C"] < -mu.cell / 2) & (P[:, 0] < 300)  # sobre la base de B
+        out[kind] = (above, np.isin(mu.labels, [1, 2]) & above)
+    above, old = out["erosion"]
+    assert above.sum() > 100 and not old.any(), old.sum()  # erosión: nada antiguo sobre la discordancia
+    assert out["deposit"][1].sum() > 50, out["deposit"][1].sum()  # depósito: C/D invaden esa zona (conflicto)
     print(f"geomodel: OK  acierto litologico {acc:.1%} en {ok.sum()} puntos; veta {vein_hit:.0%}; "
-          + ", ".join(f"{u} {v / 1e6:.1f} Mm3" for u, v in vols.items()))
+          + ", ".join(f"{u} {v / 1e6:.1f} Mm3" for u, v in vols.items())
+          + f"\n  discordancia: {above.sum()} nodos sobre la base erosiva; unidades antiguas ahí: erosión 0, "
+            f"depósito {out['deposit'][1].sum()}")
     return m
 
 

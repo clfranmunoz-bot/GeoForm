@@ -1131,20 +1131,51 @@ class ParametersDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.p = project
         self.setWindowTitle("Parámetros del modelo")
-        self.resize(680, 920)
-        f = QtWidgets.QFormLayout(self)
+        self.resize(700, 920)
+        scroll = QtWidgets.QScrollArea(widgetResizable=True)  # con cronología y grupos no cabe en 1080 px
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setWidget(QtWidgets.QWidget())
+        QtWidgets.QVBoxLayout(self).addWidget(scroll)
+        f = QtWidgets.QFormLayout(scroll.widget())
         f.setContentsMargins(20, 18, 20, 18)
         f.setVerticalSpacing(10)
         units = project.strat + [u for u in project.cfg["intrusions"] if u not in project.strat]
-        self.order = QtWidgets.QListWidget()
-        self.order.setDragDropMode(QtWidgets.QAbstractItemView.InternalMove)
-        for u in units:
-            it = QtWidgets.QListWidgetItem(u)
-            it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
-            it.setCheckState(QtCore.Qt.Checked if u in project.cfg["intrusions"] else QtCore.Qt.Unchecked)
-            self.order.addItem(it)
-        f.addRow(QtWidgets.QLabel("UNIDADES · techo a base (arrastrar) · marcar = intrusivo", objectName="SectionTitle"))
-        f.addRow(self.order)
+        # cronología: joven arriba. Vetas e intrusiones cortan a toda la estratigrafía (la más joven arriba)
+        c = project.cfg
+        veins = [u for u in project.units if u in c["veins"]]
+        rows = ([(u, "vein") for u in veins] + [(u, "intrusion") for u in reversed(c["intrusions"])] +
+                [(u, c["contacts"].get(u, "deposit")) for u in project.strat])
+        self.chrono = QtWidgets.QTableWidget(len(rows), 2)
+        self.chrono.setHorizontalHeaderLabels(["Unidad", "Tipo de contacto"])
+        self.chrono.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.chrono.verticalHeader().setDefaultSectionSize(34)
+        self.chrono.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        for r, (u, kind) in enumerate(rows):
+            self._chrono_row(r, u, kind)
+        self.chrono.setMinimumHeight(min(60 + 34 * len(rows), 300))
+        bc = QtWidgets.QHBoxLayout()
+        for text, d in (("Subir", -1), ("Bajar", 1)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(lambda _=False, d=d: self._move_chrono(d))
+            bc.addWidget(b)
+        bc.addStretch()
+        f.addRow(QtWidgets.QLabel("CRONOLOGÍA · joven arriba, techo a base · el tipo es el de la base de la unidad",
+                                  objectName="SectionTitle", wordWrap=True))
+        f.addRow(self.chrono)
+        f.addRow(bc)
+        self.groups = QtWidgets.QTableWidget(len(project.lith_counts), 3)
+        self.groups.setHorizontalHeaderLabels(["Código del CSV", "Intervalos", "Grupo"])
+        self.groups.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        for r, code in enumerate(project.lith_counts):  # de somero a profundo
+            for j, val in enumerate((code, str(project.lith_counts[code]))):
+                it = QtWidgets.QTableWidgetItem(val)
+                it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+                self.groups.setItem(r, j, it)
+            self.groups.setItem(r, 2, QtWidgets.QTableWidgetItem(c["lith_groups"].get(code, "")))
+        self.groups.setMinimumHeight(min(60 + 30 * len(project.lith_counts), 260))
+        f.addRow(QtWidgets.QLabel("AGRUPAR LITOLOGÍAS · escribe el mismo grupo en varios códigos (vacío = sin agrupar)",
+                                  objectName="SectionTitle", wordWrap=True))
+        f.addRow(self.groups)
         self.faults = QtWidgets.QTableWidget(0, 6)
         self.faults.setHorizontalHeaderLabels(["Nombre", "X", "Y", "Elev", "Dir. manteo", "Manteo"])
         self.faults.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
@@ -1204,9 +1235,6 @@ class ParametersDialog(QtWidgets.QDialog):
         self.smu = QtWidgets.QSpinBox(minimum=1, maximum=10, value=project.cfg["smu"][0])
         self.smu.setToolTip("Re-bloqueo a SMU: n×n×n bloques promediados (con dilución) para la curva ley-tonelaje")
         f.addRow("SMU (bloques por lado)", self.smu)
-        self.veins = QtWidgets.QLineEdit(", ".join(project.cfg["veins"]))
-        self.veins.setPlaceholderText("litologías separadas por coma, p. ej. Veta")
-        f.addRow("Vetas", self.veins)
         from .pit import DEFAULTS as PIT
         f.addRow(QtWidgets.QLabel("PIT ÓPTIMO · parámetros económicos", objectName="SectionTitle"))
         self.pit = {}
@@ -1224,6 +1252,33 @@ class ParametersDialog(QtWidgets.QDialog):
         bb.rejected.connect(self.reject)
         f.addRow(bb)
 
+    KINDS = {"deposit": "Depósito", "erosion": "Erosión", "intrusion": "Intrusión", "vein": "Veta"}
+
+    def _chrono_row(self, r, unit, kind):
+        it = QtWidgets.QTableWidgetItem(unit)
+        it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+        self.chrono.setItem(r, 0, it)
+        cb = QtWidgets.QComboBox()
+        for k, lab in self.KINDS.items():
+            cb.addItem(lab, k)
+        cb.setCurrentIndex(max(0, cb.findData(kind)))
+        cb.setToolTip("Depósito: se apoya sobre lo existente · Erosión: su base trunca a las unidades más antiguas · "
+                      "Intrusión y Veta: cuerpos que cortan a toda la estratigrafía")
+        self.chrono.setCellWidget(r, 1, cb)
+
+    def _chrono_rows(self):
+        return [(self.chrono.item(r, 0).text(), self.chrono.cellWidget(r, 1).currentData())
+                for r in range(self.chrono.rowCount())]
+
+    def _move_chrono(self, d):
+        r = self.chrono.currentRow()
+        rows = self._chrono_rows()
+        if 0 <= r < len(rows) and 0 <= r + d < len(rows):
+            rows[r], rows[r + d] = rows[r + d], rows[r]
+            for i in (r, r + d):
+                self._chrono_row(i, *rows[i])
+            self.chrono.selectRow(r + d)
+
     def _add_fault(self, fl):
         if fl is None:
             c = np.array([v[:3] for v in self.p.collars.values()]).mean(axis=0)
@@ -1235,19 +1290,33 @@ class ParametersDialog(QtWidgets.QDialog):
 
     def apply(self):
         c = self.p.cfg
-        items = [self.order.item(i) for i in range(self.order.count())]
-        c["intrusions"] = [it.text() for it in items if it.checkState() == QtCore.Qt.Checked]
-        c["stratigraphy"] = [it.text() for it in items if it.checkState() != QtCore.Qt.Checked]
+        old = {k: v for k, v in c["lith_groups"].items() if v}
+        new = {self.groups.item(r, 0).text(): self.groups.item(r, 2).text().strip()
+               for r in range(self.groups.rowCount()) if self.groups.item(r, 2).text().strip()}
+
+        def regroup(u):  # unidad actual -> nombres con los grupos nuevos (un grupo deshecho vuelve a sus códigos)
+            codes = [k for k in self.p.lith_counts if (old.get(k) or k) == u] or [u]
+            return list(dict.fromkeys(new.get(k) or k for k in codes))
+
+        rows = {}
+        for u, kind in self._chrono_rows():
+            names = regroup(u)
+            for n in names:  # la base de un grupo es la de su código más profundo: solo ese hereda la erosión
+                rows.setdefault(n, "deposit" if kind == "erosion" and n != names[-1] else kind)
+        c["lith_groups"] = new
+        c["stratigraphy"] = [u for u, k in rows.items() if k in ("deposit", "erosion")]
+        c["contacts"] = {u: k for u, k in rows.items() if k == "erosion"}
+        c["intrusions"] = [u for u, k in rows.items() if k == "intrusion"][::-1]  # en cfg: la más joven al final
+        c["veins"] = [u for u, k in rows.items() if k == "vein"]
         c["faults"] = []
         for r in range(self.faults.rowCount()):
             v = [self.faults.item(r, j).text() for j in range(6)]
             c["faults"].append({"name": v[0], "point": [float(x) for x in v[1:4]],
                                 "dip_direction": float(v[4]), "dip": float(v[5])})
-        c["domain"] = None if self.domain.currentIndex() == 0 else self.domain.currentText()
+        c["domain"] = None if self.domain.currentIndex() == 0 else regroup(self.domain.currentText())[0]
         c["element"] = self.element.text()
         c["cell"], c["composite"] = self.cell.value(), self.comp.value()
         c["block"] = [self.block.value()] * 3
-        c["veins"] = [v.strip() for v in self.veins.text().split(",") if v.strip()]
         c["mesh_refinement"] = self.mesh_ref.value()
         c["method"] = self.method.currentText()
         c["drift"] = self.drift.currentText()

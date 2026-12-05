@@ -5,10 +5,11 @@ datos -> modelo geológico -> compósitos -> variograma -> block model -> report
 """
 import json
 import os
+from collections import Counter
 
 import numpy as np
 
-from .app import DATA_DIR, load_assays, load_project
+from .app import DATA_DIR, group_intervals, load_assays, load_project, unit_order
 
 DEFAULTS = {
     "name": "Proyecto",
@@ -18,6 +19,8 @@ DEFAULTS = {
     "stratigraphy": None,          # techo -> base; None = orden por profundidad media
     "intrusions": [],
     "veins": [],                   # litologías modeladas como veta (techo/piso sobre plano medio)
+    "contacts": {},                # {unidad de la estratigrafía: "deposit" | "erosion"} tipo de su BASE; falta = deposit
+    "lith_groups": {},             # {código de litología del CSV: grupo}; se agrupa al cargar (vacío = sin agrupar)
     "faults": [],                  # [{name, point [x,y,elev], dip_direction, dip}]
     "cell": 10.0,
     "element": "Cu", "unit": "%",
@@ -89,6 +92,18 @@ class Project:
         mp, self.problems = self.cfg["mappings"], []  # problems: [(sondaje, tabla, fila, descripción)]
         self.collars, self.surveys, self.intervals, units = load_project(
             self.file("collars"), self.file("surveys"), self.file("intervals"), mp, self.problems)
+        n = Counter(l for ints in self.intervals.values() for *_, l in ints)
+        self.lith_counts = {u: n[u] for u in units}  # códigos del CSV, de somero a profundo
+        groups = {k: v for k, v in self.cfg["lith_groups"].items() if v}
+        if groups:  # agrupación: la configuración pasa a nombrar los grupos
+            self.intervals = group_intervals(self.intervals, groups)
+            units = unit_order(self.intervals)
+            c, tr = self.cfg, lambda u: groups.get(u) or u
+            for key in ("stratigraphy", "intrusions", "veins"):
+                if c[key]:
+                    c[key] = list(dict.fromkeys(map(tr, c[key])))
+            c["domain"] = c["domain"] and tr(c["domain"])
+            c["contacts"] = {tr(u): t for u, t in c["contacts"].items()}
         intr, veins = self.cfg["intrusions"], self.cfg["veins"]
         self.strat = [u for u in (self.cfg["stratigraphy"] or units) if u not in intr and u not in veins]
         self.units = self.strat + list(intr) + [v for v in veins if v in units]
@@ -114,7 +129,7 @@ class Project:
                               self.cfg["intrusions"], self.cfg["faults"], self.dem, self.cfg["cell"],
                               self.cfg["picks"], self.cfg["volumes"], self.units[len(self.strat) + len(self.cfg["intrusions"]):],
                               mesh_refinement=self.cfg["mesh_refinement"], drift=self.cfg["drift"],
-                              anisotropy=self.cfg["anisotropy"]).build()
+                              anisotropy=self.cfg["anisotropy"], contacts=self.cfg["contacts"]).build()
         self.blocks = self.vario = self.comp = self.all_comp = self.pit = self.xval = self.sims = None
         if estimate and self.assays:
             self.estimate()
@@ -282,6 +297,21 @@ def demo():
     p.cfg["cell"] = 15.0
     p.log = lambda *_: None
     p.build()
+    # sin agrupar y todos los contactos de depósito = volúmenes de antes (2026-12-05, celda 15)
+    before = {"Cobertura": 5913000.0, "Volcanico": 44546625.0, "Sedimentario": 34458750.0,
+              "Basamento": 63448312.5, "Porfido": 15103125.0, "Veta": 303649.6412912625}
+    vm = p.model.volumes()
+    assert list(vm) == list(before) and np.allclose(list(vm.values()), list(before.values()), rtol=1e-9), vm
+    # agrupar dos litologías: desaparecen, aparece el grupo (~ suma de volúmenes) y los intervalos contiguos se funden
+    q = demo_project()
+    q.cfg.update(cell=15.0, lith_groups={"Volcanico": "Secuencia", "Sedimentario": "Secuencia"})
+    q.log = lambda *_: None
+    q.load().build(estimate=False)
+    vq, n0 = q.model.volumes(), sum(p.lith_counts.values())
+    assert "Volcanico" not in vq and "Sedimentario" not in vq and q.strat[1] == "Secuencia", (vq, q.strat)
+    assert abs(vq["Secuencia"] - before["Volcanico"] - before["Sedimentario"]) < 0.05 * vq["Secuencia"], vq
+    assert q.lith_counts == p.lith_counts and sum(len(v) for v in q.intervals.values()) < n0  # CSV intacto, se funden
+    assert not any(a[2] == b[2] and a[1] == b[0] for v in q.intervals.values() for a, b in zip(v, v[1:]))
     # variograma y búsqueda por defecto = pipeline anterior (Variogram(xyz, vals) isótropo, 24 vecinos sin radio)
     from .estimation import Variogram, domain_block_model, domain_composites
 
@@ -329,6 +359,13 @@ def demo():
     with tempfile.TemporaryDirectory() as tmp:
         q = Project.open(p.save(os.path.join(tmp, "x.geoform")))
         assert json.dumps(q.cfg["faults"]) == json.dumps(p.cfg["faults"]) and os.path.exists(q.file("collars"))
+        # .geoform antiguo, sin las claves nuevas: toma los valores por defecto y carga igual
+        old = {k: v for k, v in q.cfg.items() if k not in ("contacts", "lith_groups")}
+        with open(os.path.join(tmp, "viejo.geoform"), "w", encoding="utf-8") as fh:
+            json.dump(old, fh)
+        o = Project.open(fh.name)
+        o.log = lambda *_: None
+        assert o.cfg["contacts"] == {} and o.cfg["lith_groups"] == {} and o.load().units == p.units, o.units
     print("project: OK\n" + p.report())
 
 

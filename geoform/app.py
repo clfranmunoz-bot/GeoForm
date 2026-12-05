@@ -49,14 +49,33 @@ def load_project(collars_csv, surveys_csv, intervals_csv, mappings=None, problem
         if hid not in surveys and md > 0:
             surveys[hid] = [(md, collars[hid][3], collars[hid][4])]
 
+    conn.close()
+    return collars, surveys, intervals, unit_order(intervals)
+
+
+def unit_order(intervals):
+    """Litologías ordenadas por profundidad media de su techo (somero -> profundo)."""
     tops = {}
     for ints in intervals.values():
         for f, _t, lith in ints:
             tops.setdefault(lith, []).append(f)
-    units = sorted(tops, key=lambda u: float(np.mean(tops[u])))  # somero -> profundo
+    return sorted(tops, key=lambda u: float(np.mean(tops[u])))
 
-    conn.close()
-    return collars, surveys, intervals, units
+
+def group_intervals(intervals, groups):
+    """Litologías agrupadas {código: grupo} (grupo vacío = sin agrupar); los intervalos contiguos de un
+    sondaje que quedan con la misma unidad se funden en uno. No modifica `intervals`."""
+    out = {}
+    for hid, ints in intervals.items():
+        merged = []
+        for f, t, lith in ints:
+            lith = groups.get(lith) or lith
+            if merged and merged[-1][2] == lith and abs(merged[-1][1] - f) < 1e-6:
+                merged[-1] = (merged[-1][0], t, lith)
+            else:
+                merged.append((f, t, lith))
+        out[hid] = merged
+    return out
 
 
 def load_assays(assays_csv, element=None, mapping=None, holes=None, problems=None):
