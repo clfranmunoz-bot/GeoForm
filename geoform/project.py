@@ -126,6 +126,14 @@ class Project:
                 self.strat.insert(next((i for i, s in enumerate(self.strat)
                                         if s in units and units.index(s) > units.index(u)), len(self.strat)), u)
         self.units = self.strat + list(intr) + [v for v in veins if v in units]
+        for f in self.cfg["faults"]:  # «Afecta a» mal escrito o de una sola capa: la falla no desplazaría nada, sin aviso
+            aff = f.get("affects") or []
+            bad = [u for u in aff if u not in self.units]
+            if bad:
+                self.log(f"Falla {f['name']}: «Afecta a» nombra unidades que no existen ({', '.join(bad)})")
+            if aff and not any(u in aff for u in self.units[len(self.strat):]) and not any(
+                    x in aff and y in aff for x, y in zip(self.strat, self.strat[1:])):
+                self.log(f"Falla {f['name']}: no desplaza nada (un contacto se desplaza si sus dos unidades están en «Afecta a»)")
         self.assays = load_assays(self.file("assays"), self.cfg["element"], mp.get("assays"), self.collars,
                                   self.problems) if self.file("assays") else None
         if self.problems:
@@ -547,6 +555,15 @@ def demo():
         assert r.cfg["faults"][0]["affects"] == aff, r.cfg["faults"]
         r.cfg["lith_groups"], r.log = {"Volcanico": "Secuencia", "Sedimentario": "Secuencia"}, lambda *_: None
         assert r.load().cfg["faults"][0]["affects"] == ["Secuencia", "Basamento"], r.cfg["faults"]
+        msgs = []  # con unidades contiguas no avisa; un nombre mal escrito (queda una sola capa) sí
+        r.log = msgs.append
+        r.cfg["faults"] = [{**r.cfg["faults"][0], "affects": r.strat[-2:]}]
+        r.load()
+        assert not any("Afecta" in m or "desplaza" in m for m in msgs), (msgs, r.strat)
+        r.cfg["faults"] = [{**r.cfg["faults"][0], "affects": ["Secuensia", "Basamento"]}]
+        r.load()
+        assert sum("no existen (Secuensia)" in m for m in msgs) == 1 and sum("no desplaza nada" in m for m in msgs) == 1, msgs
+        r.log = lambda *_: None
         with open(os.path.join(tmp, "sin_filtro.geoform"), "w", encoding="utf-8") as fh:
             json.dump({k: v for k, v in old.items() if k != "fault_filter"}, fh)
         assert Project.open(fh.name).cfg["fault_filter"] == 3.0
