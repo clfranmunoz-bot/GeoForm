@@ -75,14 +75,20 @@ class BuildThread(QtCore.QThread):
     done = QtCore.Signal(object)
     message = QtCore.Signal(str)
 
-    def __init__(self, project):
+    def __init__(self, project, estimate_only=False):
         super().__init__()
         self.project = project
+        self.estimate_only = estimate_only  # variograma/búsqueda: el modelo geológico no cambia
 
     def run(self):
         try:
-            self.project.log = self.message.emit
-            self.project.load().build()
+            p = self.project
+            p.log = self.message.emit
+            if self.estimate_only:
+                p.blocks = p.vario = p.comp = p.all_comp = p.pit = p.xval = p.sims = None
+                p.estimate()
+            else:
+                p.load().build()
             self.done.emit(None)
         except Exception as e:  # el error se muestra en la consola, la GUI sigue viva
             self.done.emit(e)
@@ -198,6 +204,8 @@ class MainWindow(QtWidgets.QMainWindow):
         btn("Abrir", "open", self.open_project, "Abrir proyecto .geoform (Ctrl+O)")
         btn("Guardar", "save", self.save_project, "Guardar proyecto (Ctrl+S)")
         btn("Parámetros", "params", self.edit_parameters, "Estratigrafía, fallas, dominio y grillas")
+        btn("Validación", "drill", self.show_validation, "Validación de sondajes: solapes, huecos, sondajes sin "
+            "collar o sin survey, collars duplicados, profundidades > max_depth")
         btn("Exportar", "export", self.export, "DXF / OBJ / block model CSV / reporte")
         btn("Captura", "camera", self.screenshot, "Guardar la vista 3D como PNG")
         btn("Fondo", "iso", self._toggle_bg, "Alternar escena clara / oscura")
@@ -249,7 +257,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.slice_on.toggled.connect(self._apply_slicer)
         f.addRow(self.slice_on)
         self.slice_dir = QtWidgets.QComboBox()
-        self.slice_dir.addItems(["Norte-Sur (corte en Y)", "Este-Oeste (corte en X)", "Horizontal (Z)"])
+        self.slice_dir.addItems(["Norte-Sur (corte en Y)", "Este-Oeste (corte en X)", "Horizontal (Z)",
+                                 "Sección del Perfil 2D (punto + azimut)"])
+        self.slice_dir.setToolTip("La sección del Perfil 2D admite cualquier azimut; se define en esa pestaña")
         self.slice_dir.currentIndexChanged.connect(self._apply_slicer)
         f.addRow("Orientación", self.slice_dir)
         self.slice_pos = QtWidgets.QSlider(QtCore.Qt.Horizontal, minimum=0, maximum=100, value=50)
@@ -267,14 +277,15 @@ class MainWindow(QtWidgets.QMainWindow):
     def _status(self, color, text):
         self.status_dot.setText(f"<span style='color:{color}'>●</span>&nbsp; {text}")
 
-    def rebuild(self):
+    def rebuild(self, estimate_only=False):
         if self.project is None or (self._thread is not None and self._thread.isRunning()):
             return
         self.setWindowTitle(f"GeoForm — {self.project.cfg['name']}")
         self.chip.setText(self.project.cfg["name"])
         self._status(theme.AMBER, "Calculando…")
-        self.overlay.show_over("Interpolando contactos, fallas e intrusivos y estimando leyes por kriging.")
-        self._thread = BuildThread(self.project)
+        self.overlay.show_over("Estimando leyes por kriging con el variograma y la búsqueda elegidos." if estimate_only
+                               else "Interpolando contactos, fallas e intrusivos y estimando leyes por kriging.")
+        self._thread = BuildThread(self.project, estimate_only)
         self._thread.message.connect(self.log)
         self._thread.message.connect(self.overlay.msg.setText)
         self._thread.done.connect(self._built)
@@ -564,12 +575,16 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.slice_on.isChecked():
             self.clip = None
         else:
-            b = np.array(self.plotter.bounds).reshape(3, 2)
-            ax = [1, 0, 2][self.slice_dir.currentIndex()]
-            o = np.zeros(3)
-            o[ax] = b[ax, 0] + (b[ax, 1] - b[ax, 0]) * self.slice_pos.value() / 100
-            n = np.zeros(3)  # se quita el lado de la cámara -> la cara de corte mira al usuario
-            n[ax] = np.sign(self.plotter.camera.position[ax] - o[ax]) or 1.0
+            if self.slice_dir.currentIndex() == 3:  # plano vertical en cualquier dirección (la posición no cuenta)
+                n, o, _ = scene.section_plane(self.project.cfg["section"], self.project.model.grid.bounds)
+                n = n * (np.sign((np.array(self.plotter.camera.position) - o) @ n) or 1.0)
+            else:
+                b = np.array(self.plotter.bounds).reshape(3, 2)
+                ax = [1, 0, 2][self.slice_dir.currentIndex()]
+                o = np.zeros(3)
+                o[ax] = b[ax, 0] + (b[ax, 1] - b[ax, 0]) * self.slice_pos.value() / 100
+                n = np.zeros(3)  # se quita el lado de la cámara -> la cara de corte mira al usuario
+                n[ax] = np.sign(self.plotter.camera.position[ax] - o[ax]) or 1.0
             if self.slice_flip.isChecked():
                 n = -n
             self.clip = (tuple(n), tuple(o))
@@ -596,8 +611,11 @@ class MainWindow(QtWidgets.QMainWindow):
             elif it.layout():
                 MainWindow._clear(it.layout())
 
+    MODELS = {"spherical": "Esférico", "exponential": "Exponencial", "gaussian": "Gaussiano",
+              "hole_effect": "Efecto hoyo"}
+
     def _fill_variogram(self):
-        from .estimation import spherical
+        from .estimation import experimental_variogram
 
         v, p = self.project.vario, self.project
         lay = self.vario_tab.layout()
@@ -605,35 +623,132 @@ class MainWindow(QtWidgets.QMainWindow):
         if v is None:
             lay.addWidget(QtWidgets.QLabel("Sin leyes o sin dominio de estimación definido.", objectName="Muted"))
             return
+        vc, sc = p.cfg["variogram"], p.cfg["search"]
+        r3 = v.range_major * v.aniso_ratios  # alcances (mayor, semi-mayor, menor) en m
         kpis = QtWidgets.QHBoxLayout()
         kpis.setSpacing(12)
-        for lab, val, sub in [("Modelo", "Esférico", f"{p.cfg['element']} en {p.cfg['domain']}"),
+        for lab, val, sub in [("Modelo", self.MODELS[v.model_type], f"{p.cfg['element']} en {p.cfg['domain']} · "
+                               f"{'manual' if vc['mode'] == 'manual' else 'ajuste automático'}"),
                               ("Nugget", f"{v.nugget:.3f}", f"{v.nugget / v.sill:.0%} del sill"),
                               ("Sill", f"{v.sill:.3f}", f"varianza {v.var:.3f}"),
-                              ("Alcance horizontal", f"{v.range_h:.0f} m", "dirección horizontal"),
-                              ("Alcance vertical", f"{v.range_v:.0f} m", f"anisotropía {v.range_v / v.range_h:.2f}")]:
+                              ("Alcances", " / ".join(f"{r:.0f}" for r in r3) + " m", "mayor / semi-mayor / menor"),
+                              ("Orientación", f"{vc['bearing']:.0f}° / {vc['plunge']:.0f}° / {vc['dip']:.0f}°",
+                               "azimut / inmersión / giro")]:
             kpis.addWidget(card(lab, val, sub))
         lay.addLayout(kpis)
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(16)
+        row.addWidget(self._vario_editor(v, vc, sc))
+
         fig, canvas = self._figure(10, 5.5)
         ax = fig.add_subplot(111)
-        for (h, g, n), lab, col, r in [(v.horiz, "Horizontal", theme.SERIES[0], v.range_h),
-                                       (v.vert, "Vertical", theme.SERIES[2], v.range_v),
-                                       (v.omni, "Omnidireccional", theme.TEXT3, None)]:
-            if not len(h):
-                continue
-            ax.scatter(h, g, s=16 + 90 * n / n.max(), color=col, alpha=0.85, edgecolors="none", label=f"{lab} · experimental", zorder=3)
-            if r:
-                hh = np.linspace(0, max(h.max(), r) * 1.1, 300)
-                ax.plot(hh, spherical(hh, v.nugget, v.sill, r), color=col, label=f"{lab} · modelo ({r:.0f} m)", zorder=2)
-                ax.axvline(r, color=col, lw=1, ls=(0, (2, 4)), alpha=0.6)
+        xyz, vals = p.comp
+        hmax = 0.0
+        for k, (lab, col) in enumerate([("Mayor", theme.SERIES[0]), ("Semi-mayor", theme.SERIES[1]),
+                                        ("Menor", theme.SERIES[2])]):
+            lag = v.lag * min(1.0, max(v.aniso_ratios[k], 0.5))  # eje corto: lags más finos
+            h, g, n = experimental_variogram(xyz, vals, lag, n_lags=12 if k < 2 else 16, direction=v.rotation_matrix[k])
+            if len(h):
+                ax.scatter(h, g, s=12 + 70 * n / n.max(), color=col, alpha=0.8, edgecolors="none", zorder=3,
+                           label=f"{lab} · experimental")
+                hmax = max(hmax, h.max())
+            hh = np.linspace(0, max(hmax, r3[0]) * 1.1, 300)
+            ax.plot(hh, (v.nugget + (v.sill - v.nugget) * v._single_model(hh, r3[k])) * (hh > 0), color=col, zorder=2,
+                    label=f"{lab} · modelo ({r3[k]:.0f} m)")
+            ax.axvline(r3[k], color=col, lw=1, ls=(0, (2, 4)), alpha=0.6)
+        h, g, n = v.omni  # en el espacio del variograma: distancias equivalentes sobre el eje mayor
+        ax.scatter(h, g, s=12 + 70 * n / n.max(), color=theme.TEXT3, alpha=0.85, edgecolors="none", marker="D",
+                   zorder=3, label="Omnidireccional (espacio isótropo)")
         ax.axhline(v.var, color=theme.TEXT2, lw=1, ls=(0, (1, 3)), label="Varianza")
         ax.set_xlabel("Distancia h (m)")
         ax.set_ylabel("γ(h)")
-        ax.set_title("Semivariograma experimental y modelo ajustado")
-        ax.set_xlim(left=0)
+        ax.set_title(f"Experimental y modelo {self.MODELS[v.model_type].lower()} por eje")
+        ax.set_xlim(0, max(hmax, r3[0]) * 1.1)
         ax.set_ylim(bottom=0)
-        ax.legend(loc="lower right", ncols=2)
-        lay.addWidget(canvas, 1)
+        ax.legend(loc="lower right", ncols=2, fontsize=8)
+        row.addWidget(canvas, 1)
+        lay.addLayout(row, 1)
+
+    def _vario_editor(self, v, vc, sc):
+        """Panel de edición del variograma y la búsqueda; «Aplicar» guarda en cfg y re-estima."""
+        w = QtWidgets.QWidget()
+        w.setFixedWidth(300)
+        f = QtWidgets.QFormLayout(w)
+        f.setContentsMargins(0, 0, 0, 0)
+        f.setVerticalSpacing(6)
+
+        def spin(val, lo, hi, dec=2, step=1.0, suffix=""):
+            s = QtWidgets.QDoubleSpinBox(minimum=lo, maximum=hi, decimals=dec, singleStep=step, suffix=suffix)
+            s.setValue(val)
+            return s
+
+        f.addRow(QtWidgets.QLabel("VARIOGRAMA", objectName="SectionTitle"))
+        mode = QtWidgets.QComboBox()
+        mode.addItem("Ajuste automático", "auto")
+        mode.addItem("Manual", "manual")
+        mode.setCurrentIndex(mode.findData(vc["mode"]))
+        model = QtWidgets.QComboBox()
+        for k, lab in self.MODELS.items():
+            model.addItem(lab, k)
+        model.setCurrentIndex(model.findData(vc["model"]))
+        nug = spin(v.nugget, 0, 1e6, 4, 0.01)
+        sill = spin(v.sill, 1e-6, 1e6, 4, 0.01)
+        rng = spin(v.range_major, 1, 1e5, 0, 5, " m")
+        semi = spin(vc["ratios"][0], 0.01, 1, 2, 0.05)
+        minor = spin(vc["ratios"][1], 0.01, 1, 2, 0.05)
+        bearing = spin(vc["bearing"], 0, 360, 1, 5, "°")
+        plunge = spin(vc["plunge"], -90, 90, 1, 5, "°")
+        dip = spin(vc["dip"], -90, 90, 1, 5, "°")
+        manual_only = (nug, sill, rng)
+        for s in manual_only:
+            s.setToolTip("En modo automático muestra el valor ajustado; elige «Manual» para fijarlo")
+        mode.currentIndexChanged.connect(lambda _: [s.setEnabled(mode.currentData() == "manual") for s in manual_only])
+        mode.currentIndexChanged.emit(mode.currentIndex())
+        semi.setToolTip("Alcance semi-mayor / mayor (1 = isótropo)")
+        minor.setToolTip("Alcance menor / mayor (1 = isótropo)")
+        bearing.setToolTip("Azimut del eje mayor desde el norte")
+        plunge.setToolTip("Inmersión del eje mayor (positiva hacia abajo)")
+        dip.setToolTip("Giro del eje semi-mayor alrededor del mayor")
+        for lab, wid in [("Modo", mode), ("Modelo", model), ("Nugget", nug), ("Meseta (sill)", sill),
+                         ("Alcance mayor", rng), ("Semi-mayor / mayor", semi), ("Menor / mayor", minor),
+                         ("Azimut eje mayor", bearing), ("Inmersión", plunge), ("Giro (dip)", dip)]:
+            f.addRow(lab, wid)
+        f.addRow(QtWidgets.QLabel("BÚSQUEDA · ORIENTADA COMO EL VARIOGRAMA", objectName="SectionTitle",
+                                  wordWrap=True))
+        smin = QtWidgets.QSpinBox(minimum=1, maximum=100, value=sc["min"])
+        smax = QtWidgets.QSpinBox(minimum=1, maximum=200, value=sc["max"])
+        radii = [spin(r if r < 1e9 else 0, 0, 1e5, 0, 10, " m") for r in (sc["radii"] or (0, 0, 0))]
+        for s in radii:
+            s.setSpecialValueText("sin límite")
+            s.setToolTip("0 = sin límite de radio en este eje")
+        for lab, wid in [("Mínimo de muestras", smin), ("Máximo de muestras", smax), ("Radio mayor", radii[0]),
+                         ("Radio semi-mayor", radii[1]), ("Radio menor", radii[2])]:
+            f.addRow(lab, wid)
+        smin.setToolTip("Un bloque con menos muestras dentro del elipsoide queda sin estimar")
+
+        def apply():
+            if mode.currentData() == "manual" and nug.value() >= sill.value():
+                QtWidgets.QMessageBox.warning(self, "GeoForm", "El nugget debe ser menor que la meseta.")
+                return
+            if smin.value() > smax.value():
+                QtWidgets.QMessageBox.warning(self, "GeoForm", "El mínimo de muestras supera al máximo.")
+                return
+            man = mode.currentData() == "manual"
+            self.project.cfg["variogram"] = {
+                "mode": mode.currentData(), "model": model.currentData(),
+                "nugget": nug.value() if man else None, "sill": sill.value() if man else None,
+                "range": rng.value() if man else None, "ratios": [semi.value(), minor.value()],
+                "bearing": bearing.value(), "plunge": plunge.value(), "dip": dip.value()}
+            r = [s.value() for s in radii]
+            self.project.cfg["search"] = {"min": smin.value(), "max": smax.value(),
+                                          "radii": [x or 1e9 for x in r] if any(r) else None}  # 0 = sin límite
+            self.log(f"Variograma {self.project.cfg['variogram']} · búsqueda {self.project.cfg['search']}")
+            self.rebuild(estimate_only=True)
+
+        ok = QtWidgets.QPushButton("Aplicar y re-estimar", objectName="Primary")
+        ok.clicked.connect(apply)
+        f.addRow(ok)
+        return w
 
     def _fill_report(self):
         p = self.project
@@ -783,10 +898,16 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, "GeoForm", f"No se pudieron leer los datos: {e}")
             return
+        if load_first and self.project.problems:
+            self.show_validation()
         d = ParametersDialog(self.project, self)
         if d.exec():
             d.apply()
             self.rebuild()
+
+    def show_validation(self):
+        if self.project is not None and hasattr(self.project, "problems"):
+            ValidationDialog(self.project.problems, self).exec()
 
     def export(self):
         if self.project is None or self.project.model is None:
@@ -847,12 +968,249 @@ class NewProjectDialog(QtWidgets.QDialog):
         bb.rejected.connect(self.reject)
         f.addRow(bb)
 
+        self.mappings = {}  # {tabla: {columna: campo}} elegido en el asistente
+
     def _ok(self):
-        if all(self.edits[k].text() for k in ("collars", "surveys", "intervals")):
+        """Asistente: un paso por tabla (collars > surveys > intervalos > leyes) con «Anterior»."""
+        from .importers.csv_importer import ImportError_
+
+        if not all(self.edits[k].text() for k in ("collars", "surveys", "intervals")):
+            return
+        files = [(k, self.edits[k].text()) for k in ("collars", "surveys", "intervals", "assays") if self.edits[k].text()]
+        k = 0
+        while 0 <= k < len(files):
+            try:
+                d = MappingStep(self, files, k, self.mappings.get(files[k][0]))
+            except (OSError, ImportError_) as e:
+                QtWidgets.QMessageBox.warning(self, "GeoForm", f"No se pudo leer el archivo: {e}")
+                return
+            if d.exec():
+                self.mappings[files[k][0]] = d.mapping()
+                k += 1
+            elif d.back:
+                k -= 1
+            else:
+                return
+        if k == len(files):
             self.accept()
 
     def project(self):
-        return Project(None, name=self.name.text(), **{k: e.text() or None for k, e in self.edits.items()})
+        return Project(None, name=self.name.text(), mappings=self.mappings,
+                       **{k: e.text() or None for k, e in self.edits.items()})
+
+
+class MappingStep(QtWidgets.QDialog):
+    """Paso del asistente: vista previa del CSV y «Importar como» por columna, precargado con lo detectado
+    (alias o mapeo previo). No deja seguir si falta una columna obligatoria o un campo se repite."""
+    LABELS = {"hole_id": "Sondaje (ID)", "x": "Este (X)", "y": "Norte (Y)", "z": "Cota (Z)",
+              "max_depth": "Profundidad máxima", "depth": "Profundidad", "azimuth": "Azimut", "dip": "Inclinación (dip)",
+              "from_depth": "Desde", "to_depth": "Hasta", "lithology": "Litología", "element": "Elemento",
+              "value": "Valor"}
+    PREVIEW = 50
+
+    def __init__(self, parent, files, k, mapping=None):
+        from .importers.csv_importer import FIELDS, columns, read_csv
+
+        super().__init__(parent)
+        self.table, path = files[k]
+        self.headers, rows = read_csv(path)
+        self.back = False
+        self.setWindowTitle(f"Importar sondajes · paso {k + 1} de {len(files)}")
+        self.resize(1080, 560)
+        v = QtWidgets.QVBoxLayout(self)
+        steps = [os.path.basename(p) for _t, p in files]
+        steps[k] = f"<b>{steps[k]}</b>"
+        v.addWidget(QtWidgets.QLabel("Tablas: " + "  ›  ".join(steps)))
+        h = QtWidgets.QHBoxLayout()
+        self.preview = QtWidgets.QTableWidget(min(len(rows), self.PREVIEW), len(self.headers))
+        self.preview.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        for i, row in enumerate(rows[:self.PREVIEW]):
+            for j, val in enumerate(row[:len(self.headers)]):
+                self.preview.setItem(i, j, QtWidgets.QTableWidgetItem(val))
+        box = QtWidgets.QVBoxLayout()
+        box.addWidget(QtWidgets.QLabel(f"Vista previa · primeras {self.preview.rowCount()} filas de {len(rows)}",
+                                       objectName="Muted"))
+        box.addWidget(self.preview)
+        h.addLayout(box, 3)
+        self.cols = QtWidgets.QTableWidget(len(self.headers), 2)
+        self.cols.setHorizontalHeaderLabels(["Columna del archivo", "Importar como"])
+        self.cols.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.cols.verticalHeader().hide()
+        self.cols.verticalHeader().setDefaultSectionSize(38)  # el desplegable cabe entero
+        found = {i: f for f, i in columns(self.headers, self.table, mapping).items()}
+        self.combos = []
+        for i, name in enumerate(self.headers):
+            self.cols.setItem(i, 0, QtWidgets.QTableWidgetItem(name))
+            c = QtWidgets.QComboBox()
+            c.addItem("No importar", None)
+            for f in FIELDS[self.table]:
+                c.addItem(self.LABELS[f], f)
+            c.setCurrentIndex(max(0, c.findData(found.get(i))))
+            c.currentIndexChanged.connect(self._check)
+            self.cols.setCellWidget(i, 1, c)
+            self.combos.append(c)
+        box = QtWidgets.QVBoxLayout()
+        box.addWidget(QtWidgets.QLabel("Columnas · obligatorias en negrita", objectName="Muted"))
+        box.addWidget(self.cols)
+        self.status = QtWidgets.QLabel(wordWrap=True)
+        box.addWidget(self.status)
+        h.addLayout(box, 2)
+        v.addLayout(h, 1)
+        bb = QtWidgets.QDialogButtonBox()
+        bb.addButton("Cancelar", QtWidgets.QDialogButtonBox.RejectRole)
+        prev = bb.addButton("Anterior", QtWidgets.QDialogButtonBox.ResetRole)
+        self.next = bb.addButton("Terminar" if k == len(files) - 1 else "Siguiente", QtWidgets.QDialogButtonBox.AcceptRole)
+        prev.clicked.connect(self._back)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self._check()
+
+    def _back(self):
+        self.back = True
+        self.reject()
+
+    def _check(self):
+        from .importers.csv_importer import REQUIRED
+
+        chosen = [c.currentData() for c in self.combos]
+        missing = [self.LABELS[f] for f in REQUIRED[self.table] if f not in chosen]
+        dups = sorted({self.LABELS[f] for f in chosen if f and chosen.count(f) > 1})
+        for j, (name, f) in enumerate(zip(self.headers, chosen)):
+            it = QtWidgets.QTableWidgetItem(f"{name}\n→ {self.LABELS[f]}" if f else f"{name}\n(no se importa)")
+            font = it.font()
+            font.setBold(f in REQUIRED[self.table])
+            it.setFont(font)
+            self.preview.setHorizontalHeaderItem(j, it)
+        self.preview.resizeColumnsToContents()
+        for i, c in enumerate(self.combos):
+            font = self.cols.item(i, 0).font()
+            font.setBold(c.currentData() in REQUIRED[self.table])
+            self.cols.item(i, 0).setFont(font)
+        msg = ([f"Falta asignar: {', '.join(missing)}."] if missing else []) + \
+              ([f"Asignado más de una vez: {', '.join(dups)}."] if dups else [])
+        self.status.setText(" ".join(msg) or "Listo: todas las columnas obligatorias están asignadas.")
+        self.status.setStyleSheet(f"color: {theme.RED if msg else theme.ACCENT}")
+        self.next.setEnabled(not msg)
+
+    def mapping(self):
+        return {name: c.currentData() for name, c in zip(self.headers, self.combos)}
+
+
+class ValidationDialog(QtWidgets.QDialog):
+    """Tabla de problemas de la base de sondajes (Project.problems)."""
+
+    def __init__(self, problems, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Validación de sondajes")
+        self.resize(860, 480)
+        v = QtWidgets.QVBoxLayout(self)
+        v.addWidget(QtWidgets.QLabel(f"{len(problems)} problemas. Los sondajes fuera de collars y los intervalos con "
+                                     "hasta ≤ desde se omiten del modelo; el resto se usa tal cual."
+                                     if problems else "Sin problemas en collars, surveys, intervalos ni leyes.",
+                                     wordWrap=True))
+        t = QtWidgets.QTableWidget(len(problems), 4)
+        t.setHorizontalHeaderLabels(["Sondaje", "Tabla", "Fila", "Problema"])
+        t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        for i, row in enumerate(problems):
+            for j, val in enumerate(row):
+                t.setItem(i, j, QtWidgets.QTableWidgetItem(str(val)))
+        t.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+        t.horizontalHeader().setStretchLastSection(True)
+        v.addWidget(t, 1)
+        bb = QtWidgets.QDialogButtonBox()
+        bb.addButton("Cerrar", QtWidgets.QDialogButtonBox.RejectRole)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+
+
+def parse_points(text):
+    """Filas «x, y, elev» pegadas (tabulador, punto y coma o coma; con ; o tabulador vale la coma decimal).
+    Las filas que no son tres números (p. ej. encabezados) se saltan. -> [[x, y, elev], ...]"""
+    out = []
+    for line in text.splitlines():
+        sep = "\t" if "\t" in line else ";" if ";" in line else ","
+        parts = [v.strip().replace(",", ".") if sep != "," else v.strip() for v in line.split(sep)]
+        try:
+            out.append([float(v) for v in parts[:3]] if len(parts) >= 3 else None)
+        except ValueError:
+            continue
+        if out[-1] is None:
+            out.pop()
+    return out
+
+
+class FaultPointsDialog(QtWidgets.QDialog):
+    """Puntos (X, Y, Elev) por donde pasa una falla: ≥ 3 la vuelven superficie curva (geomodel.fault_field)."""
+
+    def __init__(self, points, name, parent):
+        super().__init__(parent)
+        self.setWindowTitle(f"Puntos de la falla · {name}")
+        self.resize(460, 420)
+        v = QtWidgets.QVBoxLayout(self)
+        v.addWidget(QtWidgets.QLabel("Con 3 o más puntos la falla sigue una superficie curva por ellos; sin puntos "
+                                     "es el plano de la tabla. El manteo de la tabla indica el bloque colgante.",
+                                     objectName="Muted", wordWrap=True))
+        self.t = QtWidgets.QTableWidget(0, 3)
+        self.t.setHorizontalHeaderLabels(["X", "Y", "Elev"])
+        self.t.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self._add(points)
+        v.addWidget(self.t, 1)
+        row = QtWidgets.QHBoxLayout()
+        for text, fn in (("+ Fila", lambda: self._add([["", "", ""]])),
+                         ("− Fila", lambda: self.t.removeRow(self.t.currentRow())),
+                         ("Pegar", lambda: self._add(parse_points(QtWidgets.QApplication.clipboard().text()))),
+                         ("Desde CSV…", self._csv)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        row.addStretch()
+        v.addLayout(row)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+
+    def _add(self, rows):
+        for p in rows:
+            r = self.t.rowCount()
+            self.t.insertRow(r)
+            for j, val in enumerate(p):
+                self.t.setItem(r, j, QtWidgets.QTableWidgetItem(f"{val:.2f}" if isinstance(val, float) else str(val)))
+
+    def _csv(self):
+        from .importers.csv_importer import ImportError_, columns, read_csv
+
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Puntos de falla", "", "CSV (*.csv *.txt)")
+        if not path:
+            return
+        try:
+            headers, rows = read_csv(path)
+        except (OSError, ImportError_) as e:
+            QtWidgets.QMessageBox.warning(self, "GeoForm", f"No se pudo leer el archivo: {e}")
+            return
+        cols = columns(headers, "collars")  # alias de X/ESTE, Y/NORTE, ELEV/COTA/Z
+        idx = [cols[k] for k in ("x", "y", "z")] if all(k in cols for k in ("x", "y", "z")) else [0, 1, 2]
+        self._add(parse_points("\n".join(";".join(r[i] for i in idx) for r in rows if len(r) > max(idx))))
+
+    def points(self):
+        out = []
+        for r in range(self.t.rowCount()):
+            vals = [(self.t.item(r, j).text() if self.t.item(r, j) else "").strip().replace(",", ".") for j in range(3)]
+            if any(vals):
+                out.append([float(x) for x in vals])  # _ok ya validó
+        return out
+
+    def _ok(self):
+        try:
+            pts = self.points()
+        except ValueError:
+            QtWidgets.QMessageBox.warning(self, "GeoForm", "Hay celdas que no son números (X, Y y Elev).")
+            return
+        if 0 < len(pts) < 3:
+            QtWidgets.QMessageBox.warning(self, "GeoForm", "Se necesitan al menos 3 puntos (o ninguno para el plano).")
+            return
+        self.accept()
 
 
 class ParametersDialog(QtWidgets.QDialog):
@@ -862,20 +1220,51 @@ class ParametersDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.p = project
         self.setWindowTitle("Parámetros del modelo")
-        self.resize(680, 920)
-        f = QtWidgets.QFormLayout(self)
+        self.resize(700, 920)
+        scroll = QtWidgets.QScrollArea(widgetResizable=True)  # con cronología y grupos no cabe en 1080 px
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setWidget(QtWidgets.QWidget())
+        QtWidgets.QVBoxLayout(self).addWidget(scroll)
+        f = QtWidgets.QFormLayout(scroll.widget())
         f.setContentsMargins(20, 18, 20, 18)
         f.setVerticalSpacing(10)
         units = project.strat + [u for u in project.cfg["intrusions"] if u not in project.strat]
-        self.order = QtWidgets.QListWidget()
-        self.order.setDragDropMode(QtWidgets.QAbstractItemView.InternalMove)
-        for u in units:
-            it = QtWidgets.QListWidgetItem(u)
-            it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
-            it.setCheckState(QtCore.Qt.Checked if u in project.cfg["intrusions"] else QtCore.Qt.Unchecked)
-            self.order.addItem(it)
-        f.addRow(QtWidgets.QLabel("UNIDADES · techo a base (arrastrar) · marcar = intrusivo", objectName="SectionTitle"))
-        f.addRow(self.order)
+        # cronología: joven arriba. Vetas e intrusiones cortan a toda la estratigrafía (la más joven arriba)
+        c = project.cfg
+        veins = [u for u in project.units if u in c["veins"]]
+        rows = ([(u, "vein") for u in veins] + [(u, "intrusion") for u in reversed(c["intrusions"])] +
+                [(u, c["contacts"].get(u, "deposit")) for u in project.strat])
+        self.chrono = QtWidgets.QTableWidget(len(rows), 2)
+        self.chrono.setHorizontalHeaderLabels(["Unidad", "Tipo de contacto"])
+        self.chrono.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.chrono.verticalHeader().setDefaultSectionSize(34)
+        self.chrono.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        for r, (u, kind) in enumerate(rows):
+            self._chrono_row(r, u, kind)
+        self.chrono.setMinimumHeight(min(60 + 34 * len(rows), 300))
+        bc = QtWidgets.QHBoxLayout()
+        for text, d in (("Subir", -1), ("Bajar", 1)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(lambda _=False, d=d: self._move_chrono(d))
+            bc.addWidget(b)
+        bc.addStretch()
+        f.addRow(QtWidgets.QLabel("CRONOLOGÍA · joven arriba, techo a base · el tipo es el de la base de la unidad",
+                                  objectName="SectionTitle", wordWrap=True))
+        f.addRow(self.chrono)
+        f.addRow(bc)
+        self.groups = QtWidgets.QTableWidget(len(project.lith_counts), 3)
+        self.groups.setHorizontalHeaderLabels(["Código del CSV", "Intervalos", "Grupo"])
+        self.groups.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        for r, code in enumerate(project.lith_counts):  # de somero a profundo
+            for j, val in enumerate((code, str(project.lith_counts[code]))):
+                it = QtWidgets.QTableWidgetItem(val)
+                it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+                self.groups.setItem(r, j, it)
+            self.groups.setItem(r, 2, QtWidgets.QTableWidgetItem(c["lith_groups"].get(code, "")))
+        self.groups.setMinimumHeight(min(60 + 30 * len(project.lith_counts), 260))
+        f.addRow(QtWidgets.QLabel("AGRUPAR LITOLOGÍAS · escribe el mismo grupo en varios códigos (vacío = sin agrupar)",
+                                  objectName="SectionTitle", wordWrap=True))
+        f.addRow(self.groups)
         self.faults = QtWidgets.QTableWidget(0, 6)
         self.faults.setHorizontalHeaderLabels(["Nombre", "X", "Y", "Elev", "Dir. manteo", "Manteo"])
         self.faults.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
@@ -886,8 +1275,12 @@ class ParametersDialog(QtWidgets.QDialog):
         add.clicked.connect(lambda: self._add_fault(None))
         rm = QtWidgets.QPushButton("− Falla")
         rm.clicked.connect(lambda: self.faults.removeRow(self.faults.currentRow()))
+        pts = QtWidgets.QPushButton("Puntos…")
+        pts.setToolTip("Puntos por donde pasa la falla (≥ 3): superficie curva; sin puntos = plano")
+        pts.clicked.connect(self._fault_points)
         bf.addWidget(add)
         bf.addWidget(rm)
+        bf.addWidget(pts)
         bf.addStretch()
         f.addRow(QtWidgets.QLabel("FALLAS · plano por punto + orientación", objectName="SectionTitle"))
         f.addRow(self.faults)
@@ -935,9 +1328,6 @@ class ParametersDialog(QtWidgets.QDialog):
         self.smu = QtWidgets.QSpinBox(minimum=1, maximum=10, value=project.cfg["smu"][0])
         self.smu.setToolTip("Re-bloqueo a SMU: n×n×n bloques promediados (con dilución) para la curva ley-tonelaje")
         f.addRow("SMU (bloques por lado)", self.smu)
-        self.veins = QtWidgets.QLineEdit(", ".join(project.cfg["veins"]))
-        self.veins.setPlaceholderText("litologías separadas por coma, p. ej. Veta")
-        f.addRow("Vetas", self.veins)
         from .pit import DEFAULTS as PIT
         f.addRow(QtWidgets.QLabel("PIT ÓPTIMO · parámetros económicos", objectName="SectionTitle"))
         self.pit = {}
@@ -955,6 +1345,33 @@ class ParametersDialog(QtWidgets.QDialog):
         bb.rejected.connect(self.reject)
         f.addRow(bb)
 
+    KINDS = {"deposit": "Depósito", "erosion": "Erosión", "intrusion": "Intrusión", "vein": "Veta"}
+
+    def _chrono_row(self, r, unit, kind):
+        it = QtWidgets.QTableWidgetItem(unit)
+        it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+        self.chrono.setItem(r, 0, it)
+        cb = QtWidgets.QComboBox()
+        for k, lab in self.KINDS.items():
+            cb.addItem(lab, k)
+        cb.setCurrentIndex(max(0, cb.findData(kind)))
+        cb.setToolTip("Depósito: se apoya sobre lo existente · Erosión: su base trunca a las unidades más antiguas · "
+                      "Intrusión y Veta: cuerpos que cortan a toda la estratigrafía")
+        self.chrono.setCellWidget(r, 1, cb)
+
+    def _chrono_rows(self):
+        return [(self.chrono.item(r, 0).text(), self.chrono.cellWidget(r, 1).currentData())
+                for r in range(self.chrono.rowCount())]
+
+    def _move_chrono(self, d):
+        r = self.chrono.currentRow()
+        rows = self._chrono_rows()
+        if 0 <= r < len(rows) and 0 <= r + d < len(rows):
+            rows[r], rows[r + d] = rows[r + d], rows[r]
+            for i in (r, r + d):
+                self._chrono_row(i, *rows[i])
+            self.chrono.selectRow(r + d)
+
     def _add_fault(self, fl):
         if fl is None:
             c = np.array([v[:3] for v in self.p.collars.values()]).mean(axis=0)
@@ -963,22 +1380,49 @@ class ParametersDialog(QtWidgets.QDialog):
         self.faults.insertRow(r)
         for j, v in enumerate([fl["name"], *fl["point"], fl["dip_direction"], fl["dip"]]):
             self.faults.setItem(r, j, QtWidgets.QTableWidgetItem(f"{v:.1f}" if j else str(v)))
+        self.faults.item(r, 0).setData(QtCore.Qt.UserRole, fl.get("points") or [])  # viaja con la fila
+
+    def _fault_points(self):
+        r = self.faults.currentRow()
+        if r < 0:
+            QtWidgets.QMessageBox.information(self, "GeoForm", "Elige primero una falla en la tabla.")
+            return
+        it = self.faults.item(r, 0)
+        d = FaultPointsDialog(it.data(QtCore.Qt.UserRole) or [], it.text(), self)
+        if d.exec():
+            it.setData(QtCore.Qt.UserRole, d.points())
 
     def apply(self):
         c = self.p.cfg
-        items = [self.order.item(i) for i in range(self.order.count())]
-        c["intrusions"] = [it.text() for it in items if it.checkState() == QtCore.Qt.Checked]
-        c["stratigraphy"] = [it.text() for it in items if it.checkState() != QtCore.Qt.Checked]
+        old = {k: v for k, v in c["lith_groups"].items() if v}
+        new = {self.groups.item(r, 0).text(): self.groups.item(r, 2).text().strip()
+               for r in range(self.groups.rowCount()) if self.groups.item(r, 2).text().strip()}
+
+        def regroup(u):  # unidad actual -> nombres con los grupos nuevos (un grupo deshecho vuelve a sus códigos)
+            codes = [k for k in self.p.lith_counts if (old.get(k) or k) == u] or [u]
+            return list(dict.fromkeys(new.get(k) or k for k in codes))
+
+        rows = {}
+        for u, kind in self._chrono_rows():
+            names = regroup(u)
+            for n in names:  # la base de un grupo es la de su código más profundo: solo ese hereda la erosión
+                rows.setdefault(n, "deposit" if kind == "erosion" and n != names[-1] else kind)
+        c["lith_groups"] = new
+        c["stratigraphy"] = [u for u, k in rows.items() if k in ("deposit", "erosion")]
+        c["contacts"] = {u: k for u, k in rows.items() if k == "erosion"}
+        c["intrusions"] = [u for u, k in rows.items() if k == "intrusion"][::-1]  # en cfg: la más joven al final
+        c["veins"] = [u for u, k in rows.items() if k == "vein"]
         c["faults"] = []
         for r in range(self.faults.rowCount()):
             v = [self.faults.item(r, j).text() for j in range(6)]
             c["faults"].append({"name": v[0], "point": [float(x) for x in v[1:4]],
                                 "dip_direction": float(v[4]), "dip": float(v[5])})
-        c["domain"] = None if self.domain.currentIndex() == 0 else self.domain.currentText()
+            if self.faults.item(r, 0).data(QtCore.Qt.UserRole):  # sin puntos no se escribe la clave
+                c["faults"][-1]["points"] = self.faults.item(r, 0).data(QtCore.Qt.UserRole)
+        c["domain"] = None if self.domain.currentIndex() == 0 else regroup(self.domain.currentText())[0]
         c["element"] = self.element.text()
         c["cell"], c["composite"] = self.cell.value(), self.comp.value()
         c["block"] = [self.block.value()] * 3
-        c["veins"] = [v.strip() for v in self.veins.text().split(",") if v.strip()]
         c["mesh_refinement"] = self.mesh_ref.value()
         c["method"] = self.method.currentText()
         c["drift"] = self.drift.currentText()

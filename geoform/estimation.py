@@ -32,14 +32,68 @@ def domain_composites(collars, surveys, intervals, assays, domain=None, length=1
     return np.asarray(xyz, float).reshape(-1, 3), np.asarray(vals, float), np.asarray(hids)
 
 
+def adjacent_units(intervals, unit):
+    """{unidad: nº de contactos} de las unidades que tocan a `unit` en los sondajes (intervalos contiguos)."""
+    from collections import Counter
+
+    n = Counter()
+    for ints in intervals.values():
+        for (_f0, t0, l0), (f1, _t1, l1) in zip(ints, ints[1:]):
+            if abs(t0 - f1) < 1e-6 and l0 != l1 and unit in (l0, l1):
+                n[l1 if l0 == unit else l0] += 1
+    return n
+
+
+def contact_analysis(intervals, assays, a, b, length=10.0, bin=10.0, max_dist=100.0, topcut=None):
+    """Análisis de contacto A|B (borde duro o blando): ley media contra distancia, a lo largo del sondaje,
+    al contacto A|B más cercano; negativa del lado A, positiva del lado B. Cada compósito de `length` m
+    (como domain_composites, con top-cut opcional) de A o B usa solo contactos a los que llega sin cruzar
+    otra unidad. -> (centros de franja, ley media (NaN sin muestras), nº de muestras, nº de contactos A|B)."""
+    edges = np.arange(-max_dist, max_dist + bin / 2, bin)
+    d_all, v_all, n_contacts = [], [], 0
+    for hid, ints in intervals.items():
+        cs = [j for j in range(len(ints) - 1)  # contacto entre ints[j] e ints[j + 1]
+              if {ints[j][2], ints[j + 1][2]} == {a, b} and abs(ints[j][1] - ints[j + 1][0]) < 1e-6]
+        n_contacts += len(cs)
+        if not cs or not assays.get(hid):
+            continue
+        f, t, v = composite(*zip(*assays[hid]), length)
+        for md, g in zip((f + t) / 2, v):
+            k = next((i for i, (i0, i1, _l) in enumerate(ints) if i0 <= md < i1), None)
+            if k is None or np.isnan(g) or ints[k][2] not in (a, b):
+                continue
+            lith, best = ints[k][2], None
+            for j in cs:  # arriba: ints[k..j] de la misma unidad; abajo: ints[j+1..k]
+                run = ints[k:j + 1] if k <= j else ints[j + 1:k + 1]
+                if all(l == lith for *_, l in run):
+                    dist = abs(md - ints[j][1])
+                    best = dist if best is None else min(best, dist)
+            if best is not None:
+                d_all.append(-best if lith == a else best)
+                v_all.append(g if topcut is None else min(g, topcut))
+    d, val = np.asarray(d_all, float), np.asarray(v_all, float)
+    idx = np.digitize(d, edges) - 1
+    ok = (idx >= 0) & (idx < len(edges) - 1) & (np.abs(d) <= max_dist)
+    n = np.bincount(idx[ok], minlength=len(edges) - 1)
+    s = np.bincount(idx[ok], val[ok], len(edges) - 1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.where(n > 0, s / n, np.nan)
+    return (edges[:-1] + edges[1:]) / 2, mean, n, n_contacts
+
+
 def experimental_variogram(xyz, vals, lag, n_lags=12, direction=None, tol=22.5):
-    """Semivariograma experimental. direction=None omni | 'horizontal' | 'vertical'.
+    """Semivariograma experimental. direction=None omni | 'horizontal' | 'vertical' | vector 3D (eje, p. ej.
+    una fila de Variogram.rotation_matrix): pares a menos de `tol` grados de esa dirección.
     -> (h medio, gamma, n pares) por lag (lags vacíos descartados)."""
     from scipy.spatial.distance import pdist
 
     d = pdist(xyz)
     g = 0.5 * pdist(vals[:, None], "sqeuclidean")
-    if direction:
+    if direction is not None and not isinstance(direction, str):
+        u = np.asarray(direction, float) / np.linalg.norm(direction)
+        keep = pdist((xyz @ u)[:, None]) >= np.cos(np.radians(tol)) * d  # |par·u| = d cos(ángulo)
+        d, g = d[keep], g[keep]
+    elif direction:
         dz = pdist(xyz[:, 2:3])
         ang = np.degrees(np.arcsin(np.clip(dz / np.maximum(d, 1e-9), 0, 1)))  # desde la horizontal
         keep = ang <= tol if direction == "horizontal" else ang >= 90 - tol
@@ -104,13 +158,15 @@ class Variogram:
     Anisotropía 3D: matriz de rotación (bearing, plunge, dip) + alcances (major, semi-major, minor)
     Modelos anidados: suma de múltiples estructuras + nugget."""
 
-    def __init__(self, xyz, vals, lag=None, n_structures=1, model="spherical", 
-                 bearing=0.0, plunge=0.0, dip=0.0, aniso_ratios=(1.0, 1.0, 1.0)):
+    def __init__(self, xyz, vals, lag=None, n_structures=1, model="spherical",
+                 bearing=0.0, plunge=0.0, dip=0.0, aniso_ratios=(1.0, 1.0, 1.0), manual=None):
+        """manual = (nugget, meseta total, alcance mayor): manda sobre el ajuste (modo manual)."""
         self.var = float(np.var(vals))
         self.model_type = model
         ext = float(np.ptp(xyz, axis=0).max())
         self.lag = lag or ext / 15
         self.n_structures = max(1, n_structures)
+        self.bearing, self.plunge, self.dip = bearing, plunge, dip
         
         # Anisotropía 3D completa: rotación + escalado
         self.rotation_matrix = self._build_rotation_matrix(bearing, plunge, dip)
@@ -125,7 +181,14 @@ class Variogram:
         
         # Ajustar modelo anidado
         self.structures = self._fit_nested(*self.omni)
-        
+        if manual is not None:  # vacío (None) = el valor ajustado
+            n0, s0, r0 = self.structures[0]
+            nug, sill, rng = (float(m if m is not None else f) for m, f in zip(manual, (n0, n0 + s0, r0)))
+            if not (0 <= nug < sill and rng > 0):
+                raise ValueError(f"Variograma manual inválido: nugget {nug:g}, meseta {sill:g}, alcance {rng:g} "
+                                 "(se pide 0 ≤ nugget < meseta y alcance > 0)")
+            self.structures = [(nug, sill - nug, rng)]  # (nugget, meseta parcial, alcance)
+
         # Parámetros principales (primera estructura)
         self.nugget = self.structures[0][0] if self.structures else 0.0
         self.sill = sum(s[1] for s in self.structures) + self.nugget
@@ -140,26 +203,22 @@ class Variogram:
         self.aniso_3d = self.aniso_ratios / self.aniso_ratios.max()
 
     def _build_rotation_matrix(self, bearing, plunge, dip):
-        """Construye matriz de rotación 3x3 a partir de ángulos de Euler (grados).
-        bearing: azimuth del eje mayor (0=N, 90=E)
-        plunge: buzamiento del eje mayor
-        dip: rotación alrededor del eje mayor"""
+        """Matriz 3x3 cuyas filas son los ejes (mayor, semi-mayor, menor) en coords. del motor
+        (z = profundidad): xyz @ R.T da las coordenadas sobre esos ejes. Misma convención que
+        geomodel.aniso_matrix. bearing: azimut del eje mayor (0 = N, 90 = E); plunge: inmersión
+        del eje mayor hacia abajo; dip: giro del semi-mayor alrededor del eje mayor (grados)."""
         from math import cos, sin, radians
         b, p, d = map(radians, (bearing, plunge, dip))
-        
-        # Rotación Z (bearing) -> Y (plunge) -> X (dip)
-        Rb = np.array([[cos(b), -sin(b), 0], [sin(b), cos(b), 0], [0, 0, 1]])
-        Rp = np.array([[cos(p), 0, sin(p)], [0, 1, 0], [-sin(p), 0, cos(p)]])
-        Rd = np.array([[1, 0, 0], [0, cos(d), -sin(d)], [0, sin(d), cos(d)]])
-        
-        return Rb @ Rp @ Rd
+        u = np.array([sin(b) * cos(p), cos(b) * cos(p), sin(p)])
+        v0 = np.array([cos(b), -sin(b), 0.0])  # horizontal, perpendicular al mayor
+        w0 = np.cross(u, v0)
+        v = cos(d) * v0 + sin(d) * w0
+        return np.array([u, v, np.cross(u, v)])
 
     def _transform_coords(self, xyz):
         """Transforma coordenadas a espacio isótropo (rotación + escalado anisotrópico)."""
-        # Rotar
-        xyz_r = xyz @ self.rotation_matrix.T
-        # Escalar por ratios anisotrópicos
-        return xyz_r / self.aniso_ratios
+        from .kriging import _transform_aniso
+        return _transform_aniso(np.asarray(xyz, float), self.rotation_matrix, self.aniso_ratios)
 
     def _inverse_transform_coords(self, xyz_a):
         """Transforma de espacio anisotrópico a coordenadas reales."""
@@ -223,8 +282,8 @@ class Variogram:
 
     def kriging_kwargs(self):
         """Parámetros para kriging: usa la estructura principal con anisotropía 3D."""
-        return dict(range_=self.range_major, nugget=self.nugget, 
-                   sill=self.sill, aniso=self.aniso_3d,
+        # sin aniso=: rotation_matrix + aniso_ratios ya llevan al espacio donde se ajustó el variograma
+        return dict(range_=self.range_major, nugget=self.nugget, sill=self.sill, model_type=self.model_type,
                    rotation_matrix=self.rotation_matrix, aniso_ratios=self.aniso_ratios)
 
     def cov(self, h):
@@ -245,9 +304,13 @@ class Variogram:
                 f"major={self.range_major:.0f} m, ratios={self.aniso_ratios}")
 
 
-def domain_block_model(model, domain, xyz, vals, block=(10.0, 10.0, 10.0), vario=None, method="kriging"):
+def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10.0), vario=None, method="kriging",
+                       search=None):
     """Bloques regulares dentro del sólido `domain` del GeoModel, estimados con
-    los compósitos del dominio. -> pv.ImageData con cell_data 'grade' (NaN fuera)."""
+    los compósitos del dominio (hole_ids: sondaje de cada compósito, para clasificar).
+    search = {min, max, radii} (project.DEFAULTS["search"]): en kriging, un bloque con menos de `min`
+    compósitos dentro del elipsoide `radii` (orientado como el variograma) queda NaN y sin clase.
+    -> pv.ImageData con cell_data 'grade' (NaN fuera o sin estimar)."""
     import pyvista as pv
 
     from .kriging import idw
@@ -263,7 +326,9 @@ def domain_block_model(model, domain, xyz, vals, block=(10.0, 10.0, 10.0), vario
     grade = np.full(len(centers), np.nan)
     if method == "kriging":
         kw = vario.kriging_kwargs() if vario is not None else {}
-        grade[mask] = ordinary_kriging_3d(xyz, vals, centers[mask], n_neighbors=24, **kw)
+        s = search or {"min": 1, "max": 24, "radii": None}
+        grade[mask] = ordinary_kriging_3d(xyz, vals, centers[mask], n_neighbors=s["max"], min_samples=s["min"],
+                                          search_radii=s["radii"], **kw)
     elif method == "nearest":  # vecino más cercano (polígonos 3D): sin suavizado, referencia de sesgo
         from scipy.spatial import cKDTree
         grade[mask] = vals[cKDTree(xyz).query(centers[mask])[1]]
@@ -271,13 +336,14 @@ def domain_block_model(model, domain, xyz, vals, block=(10.0, 10.0, 10.0), vario
         grade[mask] = idw(xyz, vals, centers[mask], n_neighbors=12)
     vox.cell_data["grade"] = grade
     vox.cell_data["domain"] = mask.astype(np.uint8)
-    vox.cell_data["class"] = classify(xyz, centers, mask, vario, n=3, n_holes=5, k=3)
+    vox.cell_data["class"] = classify(xyz, vals, hole_ids, centers, mask & np.isfinite(grade), vario, n=3, n_holes=5, k=3)
     return vox
 
 
-def classify(xyz, centers, mask, vario, n=3, n_holes=None, k=3):
+def classify(xyz, vals, hole_ids, centers, mask, vario, n=3, n_holes=None, k=3):
     """Clasificación JORC-style: combina criterios geométricos + varianza de kriging + nº de sondajes.
-    
+
+    vals/hole_ids: ley y sondaje de cada compósito de xyz.
     Devuelve array uint8: 0=fuera, 1=Medido, 2=Indicado, 3=Inferido.
     
     Criterios (tipo JORC/NI 43-101 simplificados):
@@ -290,7 +356,7 @@ def classify(xyz, centers, mask, vario, n=3, n_holes=None, k=3):
     from scipy.spatial.distance import cdist
     
     r = vario.range_h if vario is not None and vario.range_h else 100.0
-    sill = vario.sill if vario is not None and vario.sill else np.var(xyz[:, 0]) if len(xyz) > 0 else 1.0
+    sill = vario.sill if vario is not None and vario.sill else np.var(vals) if len(vals) > 0 else 1.0
     
     out = np.zeros(len(centers), np.uint8)
     if not mask.any():
@@ -304,18 +370,17 @@ def classify(xyz, centers, mask, vario, n=3, n_holes=None, k=3):
     # Varianza de kriging si hay variograma
     if vario is not None:
         kw = vario.kriging_kwargs()
-        _, krig_var = ordinary_kriging_3d_variance(xyz, np.zeros(len(xyz)), centers[mask], **kw)
+        _, krig_var = ordinary_kriging_3d_variance(xyz, vals, centers[mask], **kw)
         # Normalizar varianza por sill
         rel_var = krig_var / max(sill, 1e-9)
     else:
         rel_var = np.ones(np.sum(mask))
     
-    # Contar sondajes únicos en vecindario
+    # Contar sondajes distintos entre los compósitos del vecindario
     if n_holes is not None:
         _, idx = tree.query(centers[mask], k=min(n_holes * 2, len(xyz)))
-        # Para simplificar, asumimos que cada muestra tiene un hole_id asociado
-        # En la práctica se pasaría hole_ids; aquí usamos una heurística
-        n_unique = np.array([len(np.unique(idx[i])) for i in range(len(idx))])
+        hole_ids = np.asarray(hole_ids)
+        n_unique = np.array([len(np.unique(hole_ids[idx[i]])) for i in range(len(idx))])
     else:
         n_unique = np.full(np.sum(mask), 3)  # default conservador
     
@@ -439,16 +504,25 @@ def cross_validate(xyz, vals, vario=None, n=300, seed=0):
                        "RMSE": float(np.sqrt(((est - real) ** 2).mean()))}
 
 
-def grade_tonnage(grades, block_volume, density, cutoffs):
-    """Tabla [(ley de corte, toneladas, ley media, metal t)] sobre bloques estimados."""
+def metal_factor(unit):
+    """Factor de la unidad de ley a fracción en masa: metal (t) = toneladas × ley × factor."""
+    factors = {"%": 0.01, "g/t": 1e-6, "ppm": 1e-6}
+    if unit not in factors:
+        raise ValueError(f"Unidad de ley desconocida: {unit!r} (admitidas: {', '.join(factors)})")
+    return factors[unit]
+
+
+def grade_tonnage(grades, block_volume, density, cutoffs, unit):
+    """Tabla [(ley de corte, toneladas, ley media, metal t)] sobre bloques estimados (ley en `unit`)."""
     g = np.asarray(grades, float)
     g = g[np.isfinite(g)]
+    k = metal_factor(unit)
     rows = []
     for c in cutoffs:
         sel = g >= c
         tonnes = sel.sum() * block_volume * density
         mean = float(g[sel].mean()) if sel.any() else 0.0
-        rows.append((float(c), float(tonnes), mean, tonnes * mean / 100.0))
+        rows.append((float(c), float(tonnes), mean, tonnes * mean * k))
     return rows
 
 
@@ -464,9 +538,31 @@ def demo():
 
     # ley-tonelaje: corte 0 -> todos los bloques; sube la ley media al subir el corte
     g = np.array([0.1, 0.5, 1.0, np.nan])
-    t = grade_tonnage(g, 1000.0, 2.5, [0.0, 0.4])
+    t = grade_tonnage(g, 1000.0, 2.5, [0.0, 0.4], "%")
     assert t[0][1] == 3 * 2500 and abs(t[0][2] - 0.5333) < 1e-3, t
     assert t[1][1] == 2 * 2500 and t[1][2] > t[0][2], t
+    # metal: 7500 t × 0.5333 % = 40 t; 7500 t × 0.5333 g/t = 0.004 t (4 kg)
+    assert abs(t[0][3] - 40.0) < 1e-9, t
+    assert abs(grade_tonnage(g, 1000.0, 2.5, [0.0], "g/t")[0][3] - 0.004) < 1e-12
+    try:
+        metal_factor("oz/t")
+        raise AssertionError("unidad desconocida debe fallar")
+    except ValueError:
+        pass
+
+    # clasificación: 4 sondajes alrededor de A, 1 sondaje muy muestreado junto a C, B lejos
+    from types import SimpleNamespace
+    z = np.arange(0.0, 100.0, 10.0)
+    hx = [(-10, -10), (-10, 10), (10, -10), (10, 10)]
+    cx = np.column_stack([np.full(50, 200.0), np.zeros(50), np.arange(0.0, 100.0, 2.0)])  # sondaje único, cada 2 m
+    cxyz = np.vstack([np.column_stack([np.full(10, x), np.full(10, y), z]) for x, y in hx] + [cx])
+    chid = np.repeat(["H1", "H2", "H3", "H4", "H5"], [10, 10, 10, 10, 50])
+    cval = np.random.default_rng(1).normal(1.0, 1.0, len(cxyz))
+    vstub = SimpleNamespace(range_h=100.0, sill=1.0,
+                            kriging_kwargs=lambda: dict(range_=100.0, nugget=0.1, sill=1.0))
+    pts = np.array([[0.0, 0, 45], [600.0, 600, 45], [203.0, 0, 45]])  # A, B, C
+    cls = classify(cxyz, cval, chid, pts, np.ones(3, bool), vstub, n=3, n_holes=5, k=3)
+    assert list(cls) == [1, 3, 3], cls  # C: un solo sondaje -> ni Medido ni Indicado
 
     assert spherical(0, 0.1, 1, 50) == 0 and abs(spherical(80, 0.1, 1, 50) - 1) < 1e-12
 
@@ -481,7 +577,65 @@ def demo():
     assert abs(np.median(sims[1:]) - np.median(vals[:300])) < 0.5 * vals.std(), np.median(sims)
     assert abs(sims[0].mean() - vals[0]) < 0.5 * vals.std(), (sims[0].mean(), vals[0])
 
-    print(f"estimation: OK  {v}")
+    # anisotropía (rotation_matrix + aniso_ratios): campo continuo a lo largo del azimut 30° y corto
+    # en perpendicular; bien orientado mejora la validación cruzada y girado 90° la empeora
+    r2 = np.random.default_rng(5)
+    b = np.radians(30)
+    u, w = np.array([np.sin(b), np.cos(b), 0]), np.array([np.cos(b), -np.sin(b), 0])
+    ax = np.column_stack([r2.uniform(0, 400, 500), r2.uniform(0, 400, 500), r2.uniform(0, 40, 500)])
+    cc = np.column_stack([r2.uniform(-100, 500, (80, 2)), r2.uniform(0, 40, 80)])
+    d = ax[:, None] - cc[None]
+    av = (r2.normal(0, 1, 80) * np.exp(-((d @ u) ** 2 / (2 * 90.0 ** 2) + (d @ w) ** 2 / (2 * 12.0 ** 2)
+                                         + d[..., 2] ** 2 / (2 * 30.0 ** 2)))).sum(1)
+    rmse = {k: cross_validate(ax, av, Variogram(ax, av, **kw), n=200)[2]["RMSE"]
+            for k, kw in [("iso", {}), ("bien", dict(bearing=30, aniso_ratios=(1, 0.15, 0.4))),
+                          ("girado", dict(bearing=120, aniso_ratios=(1, 0.15, 0.4)))]}
+    assert rmse["bien"] < 0.7 * rmse["iso"] and rmse["girado"] > 1.5 * rmse["bien"], rmse
+    ga = Variogram(ax, av, bearing=30, aniso_ratios=(1, 0.15, 0.4))
+    assert np.allclose(ga.rotation_matrix[0], u) and np.allclose(ga.rotation_matrix @ ga.rotation_matrix.T, np.eye(3))
+
+    # búsqueda: mínimo alto + radio chico deja bloques sin estimar (NaN); radio enorme no
+    tg = np.column_stack([r2.uniform(0, 400, 300), r2.uniform(0, 400, 300), r2.uniform(0, 40, 300)])
+    kw = ga.kriging_kwargs()
+    small = ordinary_kriging_3d(ax, av, tg, n_neighbors=24, min_samples=8, search_radii=(60, 25, 20), **kw)
+    big = ordinary_kriging_3d(ax, av, tg, n_neighbors=24, min_samples=8, search_radii=(1e6, 1.5e5, 4e5), **kw)
+    _, var = ordinary_kriging_3d_variance(ax, av, tg, n_neighbors=24, min_samples=8, search_radii=(60, 25, 20), **kw)
+    assert 0 < np.isnan(small).sum() < len(tg) and np.isfinite(big).all(), (np.isnan(small).sum(), np.isnan(big).sum())
+    assert np.array_equal(np.isnan(var), np.isnan(small))
+    assert np.allclose(big, ordinary_kriging_3d(ax, av, tg, n_neighbors=24, **kw))  # elipsoide enorme con las razones del variograma = vecinos de siempre
+
+    # modo manual: nugget, meseta y alcance del usuario llegan intactos al kriging
+    mv = Variogram(ax, av, model="exponential", bearing=30, plunge=10, dip=5, aniso_ratios=(1, 0.5, 0.25),
+                   manual=(0.05, 0.9, 77.0))
+    k = mv.kriging_kwargs()
+    assert (k["nugget"], k["sill"], k["range_"], k["model_type"]) == (0.05, 0.9, 77.0, "exponential"), k
+    assert np.array_equal(k["aniso_ratios"], [1, 0.5, 0.25]) and np.array_equal(
+        k["rotation_matrix"], mv._build_rotation_matrix(30, 10, 5)), k
+    try:
+        Variogram(ax, av, manual=(1.0, 0.5, 50.0))
+        raise AssertionError("nugget > meseta debe fallar")
+    except ValueError:
+        pass
+
+    # análisis de contacto. (a) A 0-50 m ley 1, B 50-100 m ley 3; compósitos de 5 m, franjas de 10 m
+    one = {"H": [(float(i), i + 1.0, 1.0 if i < 50 else 3.0) for i in range(100)]}
+    c, m, n, nc = contact_analysis({"H": [(0.0, 50.0, "A"), (50.0, 100.0, "B")]}, one, "A", "B", 5.0, 10.0, 50.0)
+    assert nc == 1 and np.allclose(c, np.arange(-45, 50, 10)) and n.tolist() == [2] * 10, (c, n)
+    assert np.allclose(m[c < 0], 1.0) and np.allclose(m[c > 0], 3.0), m
+    assert adjacent_units({"H": [(0.0, 50.0, "A"), (50.0, 100.0, "B")]}, "A") == {"B": 1}
+    # (b) C entre A y B: no hay contacto A|B, resultado vacío
+    _, m, n, nc = contact_analysis({"H": [(0.0, 40.0, "A"), (40.0, 60.0, "C"), (60.0, 100.0, "B")]}, one, "A", "B",
+                                   5.0, 10.0, 50.0)
+    assert nc == 0 and n.sum() == 0 and np.isnan(m).all(), (nc, n)
+    # (c) A-B-A con contactos a 40 y 60 m: cada muestra usa el más cercano (B 40-60 queda a ≤ 10 m de alguno)
+    aba = {"H": [(0.0, 40.0, "A"), (40.0, 60.0, "B"), (60.0, 100.0, "A")]}
+    val = {"H": [(float(i), i + 1.0, 3.0 if 40 <= i < 60 else 1.0) for i in range(100)]}
+    c, m, n, nc = contact_analysis(aba, val, "A", "B", 5.0, 10.0, 50.0)
+    assert nc == 2 and n[c > 0].tolist() == [4, 0, 0, 0, 0] and np.allclose(m[c > 0][0], 3.0), (c, n)  # B: 2,5 y 7,5 m
+    assert n[c < 0].tolist() == [0, 4, 4, 4, 4] and np.allclose(m[c < 0][1:], 1.0), n  # A: 8 + 8 muestras a < 40 m
+
+    print(f"estimation: OK  {v}\n  validación cruzada RMSE: isótropo {rmse['iso']:.3f}, bien orientado "
+          f"{rmse['bien']:.3f}, girado 90° {rmse['girado']:.3f}; búsqueda chica: {np.isnan(small).sum()} sin estimar")
 
 
 if __name__ == "__main__":

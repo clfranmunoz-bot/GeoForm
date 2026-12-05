@@ -78,6 +78,30 @@ def plane_field(fault):
     return lambda p: (np.asarray(p, float) - p0) @ n
 
 
+def fault_field(fault):
+    """Campo de una falla (>0 bloque colgante). Sin "points" (o con < 3, o alineados): el plano de siempre
+    (plane_field). Con points [[x, y, elev], ...]: plano de mejor ajuste (normal orientada como la del
+    dip_direction/dip dados) menos el desvío de los puntos a lo largo de esa normal, interpolado en las dos
+    coordenadas del plano con fit_field (TPS suavizado): vale ~0 en los puntos."""
+    q = np.asarray(fault.get("points") or [], float).reshape(-1, 3) * [1, 1, -1]  # coords. del motor
+    if len(q) < 3:
+        return plane_field(fault)
+    c = q.mean(axis=0)
+    _, s, vt = np.linalg.svd(q - c)
+    if s[1] < 1e-6 * s[0]:  # puntos alineados: no definen superficie
+        return plane_field(fault)
+    n = vt[2] * (np.sign(vt[2] @ _plane_normal(fault)) or 1.0)  # el bloque colgante sigue del lado > 0
+    E = vt[:2]  # coordenadas en el plano
+    dev = fit_field((q - c) @ E.T, (q - c) @ n)
+    return lambda p: (np.asarray(p, float) - c) @ n - dev((np.asarray(p, float) - c) @ E.T)
+
+
+def _plane_normal(fault):
+    """Normal del plano de falla dado por dip_direction/dip (apunta al bloque colgante, coords. del motor)."""
+    dd, dip = np.radians(fault["dip_direction"]), np.radians(fault["dip"])
+    return np.array([np.sin(dd) * np.sin(dip), np.cos(dd) * np.sin(dip), -np.cos(dip)])
+
+
 def topo_field(dem=None, collars=None):
     """T(p) = profundidad bajo el terreno (>0 subsuelo). dem = (xs, ys, Z elev) o collars."""
     if dem is not None:
@@ -91,17 +115,21 @@ def topo_field(dem=None, collars=None):
 
 class GeoModel:
     """strat: unidades de techo a base (joven -> viejo). intrusions: cuerpos que cortan.
-    faults: planos (ver plane_field). dem: (xs, ys, Z) en elevación o None."""
+    faults: planos o superficies por puntos (ver fault_field). dem: (xs, ys, Z) en elevación o None."""
 
     def __init__(self, collars, surveys, intervals, strat, intrusions=(), faults=(), dem=None, cell=10.0,
                  picks=None, volumes=(), veins=(), mesh_refinement=1,
-                 drift="linear", anisotropy=None):
+                 drift="linear", anisotropy=None, contacts=None):
         """picks: {unidad: [[x, y, elev], ...]} contactos trazados a mano para el techo de la unidad.
         volumes: [{name, top, bottom}] volúmenes entre dos superficies (nombres de self.surfaces).
         mesh_refinement: 1 = sin subdividir (rápido), 2 = Loop, 3 = Butterfly (suaviza contactos voxel).
         drift: "linear" | "quadratic" (tendencia de los RBF de contactos, intrusivos y vetas).
         anisotropy: {bearing, plunge, ratios} para intrusivos (3D) y contactos (rumbo y razón en planta).
+        contacts: {unidad de strat: "deposit" | "erosion"} tipo de la BASE de la unidad (falta = deposit).
+        Depósito: se acomoda sobre lo existente (el contacto no corta a las unidades más antiguas).
+        Erosión (discordancia): las unidades más antiguas quedan truncadas bajo esa base.
         """
+        self.contacts = contacts or {}
         self.collars, self.surveys, self.intervals = collars, surveys, intervals
         self.picks, self.custom_volumes = picks or {}, list(volumes)
         self.veins = [v for v in veins if v not in strat and v not in intrusions]
@@ -120,7 +148,7 @@ class GeoModel:
     # -- campos ---------------------------------------------------------------------
     def _blocks(self):
         """[(signos, side_field)] un bloque por combinación de lados de falla."""
-        ff = [plane_field(f) for f in self.faults]
+        ff = [fault_field(f) for f in self.faults]
         out = []
         for signs in itertools.product((1, -1), repeat=len(ff)):
             def side(p, signs=signs):
@@ -274,6 +302,8 @@ class GeoModel:
         tops = [None] + [[f(P) for f in self._contact_field(k, blocks, T)] for k in range(1, len(self.strat))]
 
         solids, raw = {}, {}  # raw: campo por bloque sin la falla (la malla se corta exacto en el plano)
+        # base de una unidad erosiva = techo de la siguiente (tops[i + 1], >0 debajo)
+        erosive = [i for i, u in enumerate(self.strat[:-1]) if self.contacts.get(u) == "erosion"]
         for k, u in enumerate(self.strat):
             per_block = []
             for b, side in enumerate(sides):
@@ -282,6 +312,9 @@ class GeoModel:
                     s = np.minimum(s, tops[k][b])
                 if k + 1 < len(self.strat):
                     s = np.minimum(s, -tops[k + 1][b])
+                for i in erosive:
+                    if i + 1 < k:  # más antigua que la que sigue a la erosiva: truncada bajo la discordancia
+                        s = np.minimum(s, tops[i + 1][b])
                 per_block.append(s)
             raw[u] = per_block
             solids[u] = np.max([np.minimum(s, side) for s, side in zip(per_block, sides)], axis=0)
@@ -317,7 +350,7 @@ class GeoModel:
 
         self.grid, self.topo, self.solids, self.raw = grid, T, solids, raw
         self.block_signs = [s for s, _ in blocks]
-        self.fault_values = [plane_field(f)(P) for f in self.faults]
+        self.fault_values = [fault_field(f)(P) for f in self.faults]
         stack = np.stack([solids[u] for u in self.units])
         self.labels = np.where(t > 0, np.argmax(stack, axis=0), -1)  # -1 = aire
         grid.point_data["litho"] = self.labels
@@ -477,8 +510,62 @@ def demo():
                   drift="quadratic", anisotropy={"bearing": 30, "plunge": 0, "ratios": [1.5, 1, 1]}).build()
     acc3 = float((np.array(m3.units)[m3.label_at(p_m)] == truth[ok]).mean())
     assert acc3 > 0.8, acc3
+    # falla por puntos: superficie = plano de la falla demo + ondulación de `amp` m a lo largo de su normal
+    n = _plane_normal(synth.FAULT)
+    p0 = np.array(synth.FAULT["point"]) * [1, 1, -1]
+    e1 = np.cross(n, [0, 0, 1.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(n, e1)
+
+    def surf(s, t, amp):
+        return p0 + np.outer(s, e1) + np.outer(t, e2) + np.outer(amp * np.sin(2 * np.pi * s / 300), n)
+
+    S, T = (a.ravel() for a in np.meshgrid(np.arange(-300, 301, 50.0), np.arange(-200, 201, 50.0)))
+    P = np.asarray(m.grid.points)
+    # (b) puntos coplanares = el mismo plano: mismo campo y mismos volúmenes
+    cop = {**synth.FAULT, "points": (surf(S, T, 0) * [1, 1, -1]).tolist()}
+    assert np.allclose(fault_field(cop)(P), plane_field(synth.FAULT)(P), atol=1e-6)
+    mc = GeoModel(collars, surveys, intervals, synth.STRAT, [synth.INTRUSION], [cop], dem=dem, cell=12.0,
+                  veins=[synth.VEIN]).build()
+    assert all(abs(mc.volumes()[u] - v) <= 1e-3 * v for u, v in vols.items()), (mc.volumes(), vols)
+    # (c) ondulación de 30 m: ~0 en los puntos y entre ellos, signo opuesto a cada lado, distinto del plano
+    cur = {**synth.FAULT, "points": (surf(S, T, 30) * [1, 1, -1]).tolist()}
+    f = fault_field(cur)
+    sc, tc = S[:-1] + 25, T[:-1] + 25
+    ctl = surf(sc, tc, 30)[(np.abs(sc) < 300) & (np.abs(tc) < 200)]
+    assert np.abs(f(surf(S, T, 30))).max() < 0.5 and np.abs(f(ctl)).max() < 3, np.abs(f(ctl)).max()
+    assert (f(ctl + 20 * n) > 0).all() and (f(ctl - 20 * n) < 0).all()
+    assert np.abs(f(ctl) - plane_field(synth.FAULT)(ctl)).max() > 20
+    # (d) el modelo construye y la malla de la falla curva no es plana
+    mf = GeoModel(collars, surveys, intervals, synth.STRAT, [synth.INTRUSION], [cur], dem=dem, cell=12.0).build()
+    v = np.asarray(mf.fault_mesh(0).points)
+    w = (v - v.mean(axis=0)) @ np.linalg.svd(v - v.mean(axis=0), full_matrices=False)[2][2]
+    assert np.ptp(w) > 20 and all(x > 0 for x in mf.volumes().values()), np.ptp(w)
+    # discordancia: B con base horizontal a 60 m sobre C/D inclinadas (contacto C/D: z = -40 + 0.5 x).
+    # Al oeste (x < 200) los sondajes son cortos (solo B) y el contacto C/D se extrapola por encima de 60 m.
+    col, sur, itv = {}, {}, {}
+    for x in np.arange(0.0, 401.0, 50.0):
+        for y in np.arange(0.0, 401.0, 50.0):
+            h, zcd = f"U{x:.0f}_{y:.0f}", -40 + 0.5 * x
+            col[h] = (x, y, 0.0, 0.0, -90.0)
+            if zcd <= 60:
+                sur[h], itv[h] = [(55.0, 0.0, -90.0)], [(0.0, 55.0, "B")]
+            else:
+                sur[h], itv[h] = [(250.0, 0.0, -90.0)], [(0.0, 60.0, "B"), (60.0, zcd, "C"), (zcd, 250.0, "D")]
+    out = {}
+    for kind in ("erosion", "deposit"):
+        mu = GeoModel(col, sur, itv, ["B", "C", "D"], cell=10.0, contacts={"B": kind}).build()
+        P = np.asarray(mu.grid.points)
+        sub = mu.labels >= 0
+        above = sub & (mu.surfaces["Techo C"] < -mu.cell / 2) & (P[:, 0] < 300)  # sobre la base de B
+        out[kind] = (above, np.isin(mu.labels, [1, 2]) & above)
+    above, old = out["erosion"]
+    assert above.sum() > 100 and not old.any(), old.sum()  # erosión: nada antiguo sobre la discordancia
+    assert out["deposit"][1].sum() > 50, out["deposit"][1].sum()  # depósito: C/D invaden esa zona (conflicto)
     print(f"geomodel: OK  acierto litologico {acc:.1%} en {ok.sum()} puntos; veta {vein_hit:.0%}; "
-          + ", ".join(f"{u} {v / 1e6:.1f} Mm3" for u, v in vols.items()))
+          + ", ".join(f"{u} {v / 1e6:.1f} Mm3" for u, v in vols.items())
+          + f"\n  discordancia: {above.sum()} nodos sobre la base erosiva; unidades antiguas ahí: erosión 0, "
+            f"depósito {out['deposit'][1].sum()}")
     return m
 
 

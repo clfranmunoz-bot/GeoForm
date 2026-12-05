@@ -208,6 +208,16 @@ def section(kw, normal, origin):
     return {**kw, "mesh": mesh.clip(normal=normal, origin=origin)} if mesh.n_points else kw
 
 
+def section_plane(sec, bounds):
+    """Sección vertical {x, y, azimuth} -> (normal, origen, dirección) horizontales; x/y None = centro de
+    `bounds`. azimuth = rumbo de la línea (90 = E-O mirando al norte, 180 = N-S mirando al este); la normal
+    apunta hacia donde mira la cámara, así la dirección de la línea queda a la derecha."""
+    a = np.radians(sec["azimuth"])
+    b = np.array(bounds).reshape(3, 2)
+    o = np.array([b[0].mean() if sec.get("x") is None else sec["x"], b[1].mean() if sec.get("y") is None else sec["y"], 0.0])
+    return np.round([-np.cos(a), np.sin(a), 0.0], 12), o, np.round([np.sin(a), np.cos(a), 0.0], 12)
+
+
 def section_faces(project, normal, origin):
     """Cara de corte por unidad (tapa del slicer) -> [(unidad, malla)] en elevación.
     Cada unidad se recorta contra cada otra por la diferencia de sus campos: en cada triángulo del

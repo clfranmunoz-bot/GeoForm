@@ -18,6 +18,8 @@ DEFAULTS = {"price": 8500.0, "recovery": 0.88, "mine_cost": 2.5, "proc_cost": 14
 
 def block_values(project, P, block, cfg):
     """Valor ($) y ley de bloques con centros P (coords. motor); aire = NaN."""
+    from .estimation import metal_factor
+
     m = project.model
     lab = m.label_at(P)
     grade = np.zeros(len(P))
@@ -31,7 +33,7 @@ def block_values(project, P, block, cfg):
         grade[np.where(ok)[0]] = np.nan_to_num(g)
     dens = np.array([project.density(u) for u in m.units] + [0.0])[lab]  # lab -1 -> aire
     t = dens * block ** 3
-    k = 0.01 if project.cfg["unit"] == "%" else 1e-6  # % -> fracción; g/t -> t/t
+    k = metal_factor(project.cfg["unit"])  # ley -> fracción; precio en US$/t de metal
     proc = grade * k * cfg["recovery"] * cfg["price"] - cfg["proc_cost"]
     value = t * (np.maximum(proc, 0) - cfg["mine_cost"])
     value[lab < 0] = np.nan

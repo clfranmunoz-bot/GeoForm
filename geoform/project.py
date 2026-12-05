@@ -5,18 +5,22 @@ datos -> modelo geológico -> compósitos -> variograma -> block model -> report
 """
 import json
 import os
+from collections import Counter
 
 import numpy as np
 
-from .app import DATA_DIR, load_assays, load_project
+from .app import DATA_DIR, group_intervals, load_assays, load_project, unit_order
 
 DEFAULTS = {
     "name": "Proyecto",
     "collars": "collars.csv", "surveys": "surveys.csv", "intervals": "intervals.csv",
+    "mappings": {},                # {tabla: {columna del CSV: campo o None}} del asistente; vacío = alias
     "assays": None, "topography": None, "satellite": None,
     "stratigraphy": None,          # techo -> base; None = orden por profundidad media
     "intrusions": [],
     "veins": [],                   # litologías modeladas como veta (techo/piso sobre plano medio)
+    "contacts": {},                # {unidad de la estratigrafía: "deposit" | "erosion"} tipo de su BASE; falta = deposit
+    "lith_groups": {},             # {código de litología del CSV: grupo}; se agrupa al cargar (vacío = sin agrupar)
     "faults": [],                  # [{name, point [x,y,elev], dip_direction, dip}]
     "cell": 10.0,
     "element": "Cu", "unit": "%",
@@ -28,12 +32,22 @@ DEFAULTS = {
     "colors": {},
     "picks": {},                   # {unidad: [[x,y,elev]]} contactos trazados en el perfil 2D
     "volumes": [],                 # [{name, top, bottom}] volúmenes entre superficies
+    "section": {"x": None, "y": None, "azimuth": 90.0, "width": 25.0},  # perfil 2D: punto (None = centro), rumbo, ancho
+
     "topcut": None,                # ley máxima de compósitos (capping); None = sin recorte
     "shells": [0.5, 1.0],          # leyes de corte de las envolventes de ley (modelo numérico)
     "pit": {},                     # parámetros económicos del pit (ver pit.DEFAULTS)
     "drift": "linear",             # tendencia de los RBF del modelo geológico: linear | quadratic
     "anisotropy": {"bearing": 0.0, "plunge": 0.0, "ratios": [1.0, 1.0, 1.0]},  # elipsoide de los RBF
     "method": "kriging",           # estimación de bloques: kriging | idw | nearest
+    # variograma de la ley: auto = ajuste (con el modelo y las direcciones elegidas); manual = nugget,
+    # meseta y alcance mayor del usuario. ratios = semi-mayor/mayor y menor/mayor. bearing = azimut del
+    # eje mayor, plunge = inmersión, dip = giro del semi-mayor (grados). Por defecto: isótropo automático.
+    "variogram": {"mode": "auto", "model": "spherical", "nugget": None, "sill": None, "range": None,
+                  "ratios": [1.0, 1.0], "bearing": 0.0, "plunge": 0.0, "dip": 0.0},
+    # búsqueda del kriging de bloques: min/max compósitos y radios (mayor, semi-mayor, menor) del
+    # elipsoide, orientado como el variograma; radii None = sin límite
+    "search": {"min": 1, "max": 24, "radii": None},
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -75,12 +89,32 @@ class Project:
 
     # -- pipeline -------------------------------------------------------------------
     def load(self):
+        mp, self.problems = self.cfg["mappings"], []  # problems: [(sondaje, tabla, fila, descripción)]
         self.collars, self.surveys, self.intervals, units = load_project(
-            self.file("collars"), self.file("surveys"), self.file("intervals"))
+            self.file("collars"), self.file("surveys"), self.file("intervals"), mp, self.problems)
+        n = Counter(l for ints in self.intervals.values() for *_, l in ints)
+        self.lith_counts = {u: n[u] for u in units}  # códigos del CSV, de somero a profundo
+        groups = {k: v for k, v in self.cfg["lith_groups"].items() if v}
+        if groups:  # agrupación: la configuración pasa a nombrar los grupos
+            self.intervals = group_intervals(self.intervals, groups)
+            units = unit_order(self.intervals)
+            c, tr = self.cfg, lambda u: groups.get(u) or u
+            for key in ("stratigraphy", "intrusions", "veins"):
+                if c[key]:
+                    c[key] = list(dict.fromkeys(map(tr, c[key])))
+            c["domain"] = c["domain"] and tr(c["domain"])
+            c["contacts"] = {tr(u): t for u, t in c["contacts"].items()}
         intr, veins = self.cfg["intrusions"], self.cfg["veins"]
         self.strat = [u for u in (self.cfg["stratigraphy"] or units) if u not in intr and u not in veins]
         self.units = self.strat + list(intr) + [v for v in veins if v in units]
-        self.assays = load_assays(self.file("assays"), self.cfg["element"]) if self.file("assays") else None
+        self.assays = load_assays(self.file("assays"), self.cfg["element"], mp.get("assays"), self.collars,
+                                  self.problems) if self.file("assays") else None
+        if self.problems:
+            self.log(f"Validación de sondajes: {len(self.problems)} problemas")
+            for h, t, line, msg in self.problems[:50]:
+                self.log(f"  {h} · {t} fila {line}: {msg}")
+            if len(self.problems) > 50:
+                self.log(f"  … y {len(self.problems) - 50} más (botón «Validación»)")
         self.dem = None
         if self.file("topography"):
             from .topography import load_dem
@@ -95,7 +129,7 @@ class Project:
                               self.cfg["intrusions"], self.cfg["faults"], self.dem, self.cfg["cell"],
                               self.cfg["picks"], self.cfg["volumes"], self.units[len(self.strat) + len(self.cfg["intrusions"]):],
                               mesh_refinement=self.cfg["mesh_refinement"], drift=self.cfg["drift"],
-                              anisotropy=self.cfg["anisotropy"]).build()
+                              anisotropy=self.cfg["anisotropy"], contacts=self.cfg["contacts"]).build()
         self.blocks = self.vario = self.comp = self.all_comp = self.pit = self.xval = self.sims = None
         if estimate and self.assays:
             self.estimate()
@@ -105,7 +139,7 @@ class Project:
         from .estimation import Variogram, domain_block_model, domain_composites
 
         dom = self.cfg["domain"]
-        xyz, vals, _ = domain_composites(self.collars, self.surveys, self.intervals, self.assays,
+        xyz, vals, hids = domain_composites(self.collars, self.surveys, self.intervals, self.assays,
                                          dom, self.cfg["composite"])
         if len(vals) < 10:
             self.log(f"Estimación omitida: solo {len(vals)} compósitos en {dom or 'todo'}")
@@ -118,13 +152,17 @@ class Project:
         self.comp = (xyz, vals)
         self.all_comp = domain_composites(self.collars, self.surveys, self.intervals, self.assays,
                                           None, self.cfg["composite"])[:2]
-        self.vario = Variogram(xyz, vals)
+        vc = self.cfg["variogram"]
+        self.vario = Variogram(xyz, vals, model=vc["model"], bearing=vc["bearing"], plunge=vc["plunge"], dip=vc["dip"],
+                               aniso_ratios=(1.0, *vc["ratios"]),
+                               manual=(vc["nugget"], vc["sill"], vc["range"]) if vc["mode"] == "manual" else None)
         self.log(f"Variograma ({len(vals)} compósitos en {dom or 'todo'}): {self.vario}")
         if dom:
             from .estimation import cross_validate
             from .pit import optimize
 
-            self.blocks = domain_block_model(self.model, dom, xyz, vals, tuple(self.cfg["block"]), self.vario, self.cfg["method"])
+            self.blocks = domain_block_model(self.model, dom, xyz, vals, hids, tuple(self.cfg["block"]), self.vario, self.cfg["method"],
+                                             self.cfg["search"])
             self.xval = cross_validate(xyz, vals, self.vario)
             self.log("Validación cruzada: " + ", ".join(f"{k} {v:.3f}" for k, v in self.xval[2].items()))
             if self.cfg["simulations"]:
@@ -163,6 +201,18 @@ class Project:
         out = [(u, v, v * self.density(u)) for u, v in self.model.volumes().items()]
         return out + [(n, self.model.custom_volume(n), self.model.custom_volume(n) * self.density(n)) for n in self.model.custom]
 
+    def contact_analysis(self, a, b=None):
+        """Ley contra distancia al contacto a|b (estimation.contact_analysis) con los intervalos ya agrupados,
+        el largo de compósito y el top-cut de la estimación; franjas de un compósito hasta 10 compósitos.
+        b None = la unidad con más contactos con `a`. -> (b, centros, ley media, nº muestras, nº contactos)."""
+        from .estimation import adjacent_units, contact_analysis
+
+        if b is None:
+            near = adjacent_units(self.intervals, a).most_common(1)
+            b = near[0][0] if near else None
+        L = self.cfg["composite"]
+        return (b, *contact_analysis(self.intervals, self.assays or {}, a, b, L, L, 10 * L, self.cfg["topcut"]))
+
     def grade_tonnage(self):
         """Curva ley-tonelaje; con smu != [1,1,1] sobre bloques SMU diluidos (re-bloqueo)."""
         from .estimation import grade_tonnage, regularize
@@ -174,17 +224,17 @@ class Project:
             g, inside = regularize(g, np.array(self.blocks.dimensions) - 1, f)
             g[inside == 0] = np.nan
         bv = float(np.prod(self.cfg["block"])) * np.prod(f)
-        return grade_tonnage(g, bv, self.density(self.cfg["domain"]), self.cfg["cutoffs"])
+        return grade_tonnage(g, bv, self.density(self.cfg["domain"]), self.cfg["cutoffs"], self.cfg["unit"])
 
     def classification(self, cutoff=0.0):
-        """[(categoría, t, ley, metal)] sobre la ley de corte (metal en t; ley en % -> /100)."""
-        from .estimation import CLASSES
+        """[(categoría, t, ley, metal)] sobre la ley de corte (metal en t, según la unidad de ley)."""
+        from .estimation import CLASSES, metal_factor
 
         if self.blocks is None:
             return []
         g, c = self.blocks.cell_data["grade"], self.blocks.cell_data["class"]
         bt = float(np.prod(self.cfg["block"])) * self.density(self.cfg["domain"])
-        k = 0.01 if self.cfg["unit"] == "%" else 1.0
+        k = metal_factor(self.cfg["unit"])
         out = []
         for i, name in enumerate(CLASSES, 1):
             m = (c == i) & (g >= cutoff)
@@ -259,6 +309,55 @@ def demo():
     p.cfg["cell"] = 15.0
     p.log = lambda *_: None
     p.build()
+    # sin agrupar y todos los contactos de depósito = volúmenes de antes (2026-12-05, celda 15)
+    before = {"Cobertura": 5913000.0, "Volcanico": 44546625.0, "Sedimentario": 34458750.0,
+              "Basamento": 63448312.5, "Porfido": 15103125.0, "Veta": 303649.6412912625}
+    vm = p.model.volumes()
+    assert list(vm) == list(before) and np.allclose(list(vm.values()), list(before.values()), rtol=1e-9), vm
+    # análisis de contacto dominio | vecino con más contactos: muestras a ambos lados, pórfido más rico
+    b, c, m, n, nc = p.contact_analysis(p.cfg["domain"])
+    assert b == "Volcanico" and nc > 0 and n[c < 0].sum() > 0 and n[c > 0].sum() > 0, (b, nc, n)
+    assert np.nanmean(m[c < 0]) > 2 * np.nanmean(m[c > 0]), m  # borde duro en el demo
+    # agrupar dos litologías: desaparecen, aparece el grupo (~ suma de volúmenes) y los intervalos contiguos se funden
+    q = demo_project()
+    q.cfg.update(cell=15.0, lith_groups={"Volcanico": "Secuencia", "Sedimentario": "Secuencia"})
+    q.log = lambda *_: None
+    q.load().build(estimate=False)
+    vq, n0 = q.model.volumes(), sum(p.lith_counts.values())
+    assert "Volcanico" not in vq and "Sedimentario" not in vq and q.strat[1] == "Secuencia", (vq, q.strat)
+    assert abs(vq["Secuencia"] - before["Volcanico"] - before["Sedimentario"]) < 0.05 * vq["Secuencia"], vq
+    assert q.lith_counts == p.lith_counts and sum(len(v) for v in q.intervals.values()) < n0  # CSV intacto, se funden
+    assert not any(a[2] == b[2] and a[1] == b[0] for v in q.intervals.values() for a, b in zip(v, v[1:]))
+    # variograma y búsqueda por defecto = pipeline anterior (Variogram(xyz, vals) isótropo, 24 vecinos sin radio)
+    from .estimation import Variogram, domain_block_model, domain_composites
+
+    v, g = p.vario, p.blocks.cell_data["grade"]
+    assert np.allclose([v.nugget, v.sill, v.range_major], [0.031065353522925988, 0.16518223724089096,
+                                                           130.07726381488112], rtol=1e-6), v  # cifras de 2026-12-04
+    assert np.isfinite(g).sum() == 15129 and np.isclose(np.nansum(g), 18650.3251127566, rtol=1e-6), np.nansum(g)
+    xyz, vals, hids = domain_composites(p.collars, p.surveys, p.intervals, p.assays, p.cfg["domain"], p.cfg["composite"])
+    old = Variogram(xyz, vals)
+    assert (old.nugget, old.sill, old.range_major) == (v.nugget, v.sill, v.range_major)
+    assert np.array_equal(domain_block_model(p.model, p.cfg["domain"], xyz, vals, hids, tuple(p.cfg["block"]), old)
+                          .cell_data["grade"], g, equal_nan=True)
+    # búsqueda: mínimo alto + radio chico -> bloques sin estimar (NaN, sin clase, fuera de reportes); radio enorme no
+    for radii, some_nan in (([20.0, 20.0, 10.0], True), ([1e6, 1e6, 1e6], False)):
+        b = domain_block_model(p.model, p.cfg["domain"], xyz, vals, hids, tuple(p.cfg["block"]), v, "kriging",
+                               {"min": 12, "max": 24, "radii": radii})
+        nan = np.isnan(b.cell_data["grade"]) & (b.cell_data["domain"] == 1)
+        assert nan.any() == some_nan and not b.cell_data["class"][nan].any(), (radii, nan.sum())
+    # modo manual: los parámetros del .geoform llegan intactos al kriging
+    p.cfg["variogram"] = {"mode": "manual", "model": "gaussian", "nugget": 0.02, "sill": 0.2, "range": 90.0,
+                          "ratios": [0.6, 0.3], "bearing": 45.0, "plunge": 15.0, "dip": 0.0}
+    p.cfg["search"] = {"min": 4, "max": 20, "radii": [150.0, 90.0, 45.0]}
+    p.estimate()
+    kw = p.vario.kriging_kwargs()
+    assert (kw["nugget"], kw["sill"], kw["range_"], kw["model_type"]) == (0.02, 0.2, 90.0, "gaussian"), kw
+    assert np.allclose(kw["aniso_ratios"], [1, 0.6, 0.3]) and np.allclose(kw["rotation_matrix"][0][2],
+                                                                           np.sin(np.radians(15))), kw
+    p.cfg["variogram"], p.cfg["search"] = DEFAULTS["variogram"], DEFAULTS["search"]
+    p.estimate()
+    assert np.array_equal(p.blocks.cell_data["grade"], g, equal_nan=True)  # de vuelta a los valores por defecto
     vols = dict((u, v) for u, v, _ in p.volume_report())
     assert all(v > 0 for v in vols.values()), vols
     gt = p.grade_tonnage()
@@ -276,6 +375,19 @@ def demo():
     with tempfile.TemporaryDirectory() as tmp:
         q = Project.open(p.save(os.path.join(tmp, "x.geoform")))
         assert json.dumps(q.cfg["faults"]) == json.dumps(p.cfg["faults"]) and os.path.exists(q.file("collars"))
+        # .geoform antiguo, sin las claves nuevas: toma los valores por defecto y carga igual
+        old = {k: v for k, v in q.cfg.items() if k not in ("contacts", "lith_groups")}
+        with open(os.path.join(tmp, "viejo.geoform"), "w", encoding="utf-8") as fh:
+            json.dump(old, fh)
+        o = Project.open(fh.name)
+        o.log = lambda *_: None
+        assert o.cfg["contacts"] == {} and o.cfg["lith_groups"] == {} and o.load().units == p.units, o.units
+        assert all("points" not in f for f in o.cfg["faults"])  # fallas planas: sin la clave nueva
+        # falla por puntos: guardar y abrir los conserva tal cual
+        pts = [[1300.0, 2250.0, 450.0], [1360.0, 2300.0, 380.0], [1320.0, 2330.0, 300.0], [1280.0, 2260.0, 330.0]]
+        o.cfg["faults"] = [{**o.cfg["faults"][0], "points": pts}]
+        r = Project.open(o.save(os.path.join(tmp, "curva.geoform")))
+        assert r.cfg["faults"][0]["points"] == pts, r.cfg["faults"]
     print("project: OK\n" + p.report())
 
 
