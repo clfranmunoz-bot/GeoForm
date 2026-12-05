@@ -37,6 +37,14 @@ DEFAULTS = {
     "drift": "linear",             # tendencia de los RBF del modelo geológico: linear | quadratic
     "anisotropy": {"bearing": 0.0, "plunge": 0.0, "ratios": [1.0, 1.0, 1.0]},  # elipsoide de los RBF
     "method": "kriging",           # estimación de bloques: kriging | idw | nearest
+    # variograma de la ley: auto = ajuste (con el modelo y las direcciones elegidas); manual = nugget,
+    # meseta y alcance mayor del usuario. ratios = semi-mayor/mayor y menor/mayor. bearing = azimut del
+    # eje mayor, plunge = inmersión, dip = giro del semi-mayor (grados). Por defecto: isótropo automático.
+    "variogram": {"mode": "auto", "model": "spherical", "nugget": None, "sill": None, "range": None,
+                  "ratios": [1.0, 1.0], "bearing": 0.0, "plunge": 0.0, "dip": 0.0},
+    # búsqueda del kriging de bloques: min/max compósitos y radios (mayor, semi-mayor, menor) del
+    # elipsoide, orientado como el variograma; radii None = sin límite
+    "search": {"min": 1, "max": 24, "radii": None},
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -129,13 +137,17 @@ class Project:
         self.comp = (xyz, vals)
         self.all_comp = domain_composites(self.collars, self.surveys, self.intervals, self.assays,
                                           None, self.cfg["composite"])[:2]
-        self.vario = Variogram(xyz, vals)
+        vc = self.cfg["variogram"]
+        self.vario = Variogram(xyz, vals, model=vc["model"], bearing=vc["bearing"], plunge=vc["plunge"], dip=vc["dip"],
+                               aniso_ratios=(1.0, *vc["ratios"]),
+                               manual=(vc["nugget"], vc["sill"], vc["range"]) if vc["mode"] == "manual" else None)
         self.log(f"Variograma ({len(vals)} compósitos en {dom or 'todo'}): {self.vario}")
         if dom:
             from .estimation import cross_validate
             from .pit import optimize
 
-            self.blocks = domain_block_model(self.model, dom, xyz, vals, hids, tuple(self.cfg["block"]), self.vario, self.cfg["method"])
+            self.blocks = domain_block_model(self.model, dom, xyz, vals, hids, tuple(self.cfg["block"]), self.vario, self.cfg["method"],
+                                             self.cfg["search"])
             self.xval = cross_validate(xyz, vals, self.vario)
             self.log("Validación cruzada: " + ", ".join(f"{k} {v:.3f}" for k, v in self.xval[2].items()))
             if self.cfg["simulations"]:
@@ -270,6 +282,36 @@ def demo():
     p.cfg["cell"] = 15.0
     p.log = lambda *_: None
     p.build()
+    # variograma y búsqueda por defecto = pipeline anterior (Variogram(xyz, vals) isótropo, 24 vecinos sin radio)
+    from .estimation import Variogram, domain_block_model, domain_composites
+
+    v, g = p.vario, p.blocks.cell_data["grade"]
+    assert np.allclose([v.nugget, v.sill, v.range_major], [0.031065353522925988, 0.16518223724089096,
+                                                           130.07726381488112], rtol=1e-6), v  # cifras de 2026-12-04
+    assert np.isfinite(g).sum() == 15129 and np.isclose(np.nansum(g), 18650.3251127566, rtol=1e-6), np.nansum(g)
+    xyz, vals, hids = domain_composites(p.collars, p.surveys, p.intervals, p.assays, p.cfg["domain"], p.cfg["composite"])
+    old = Variogram(xyz, vals)
+    assert (old.nugget, old.sill, old.range_major) == (v.nugget, v.sill, v.range_major)
+    assert np.array_equal(domain_block_model(p.model, p.cfg["domain"], xyz, vals, hids, tuple(p.cfg["block"]), old)
+                          .cell_data["grade"], g, equal_nan=True)
+    # búsqueda: mínimo alto + radio chico -> bloques sin estimar (NaN, sin clase, fuera de reportes); radio enorme no
+    for radii, some_nan in (([20.0, 20.0, 10.0], True), ([1e6, 1e6, 1e6], False)):
+        b = domain_block_model(p.model, p.cfg["domain"], xyz, vals, hids, tuple(p.cfg["block"]), v, "kriging",
+                               {"min": 12, "max": 24, "radii": radii})
+        nan = np.isnan(b.cell_data["grade"]) & (b.cell_data["domain"] == 1)
+        assert nan.any() == some_nan and not b.cell_data["class"][nan].any(), (radii, nan.sum())
+    # modo manual: los parámetros del .geoform llegan intactos al kriging
+    p.cfg["variogram"] = {"mode": "manual", "model": "gaussian", "nugget": 0.02, "sill": 0.2, "range": 90.0,
+                          "ratios": [0.6, 0.3], "bearing": 45.0, "plunge": 15.0, "dip": 0.0}
+    p.cfg["search"] = {"min": 4, "max": 20, "radii": [150.0, 90.0, 45.0]}
+    p.estimate()
+    kw = p.vario.kriging_kwargs()
+    assert (kw["nugget"], kw["sill"], kw["range_"], kw["model_type"]) == (0.02, 0.2, 90.0, "gaussian"), kw
+    assert np.allclose(kw["aniso_ratios"], [1, 0.6, 0.3]) and np.allclose(kw["rotation_matrix"][0][2],
+                                                                           np.sin(np.radians(15))), kw
+    p.cfg["variogram"], p.cfg["search"] = DEFAULTS["variogram"], DEFAULTS["search"]
+    p.estimate()
+    assert np.array_equal(p.blocks.cell_data["grade"], g, equal_nan=True)  # de vuelta a los valores por defecto
     vols = dict((u, v) for u, v, _ in p.volume_report())
     assert all(v > 0 for v in vols.values()), vols
     gt = p.grade_tonnage()

@@ -75,14 +75,20 @@ class BuildThread(QtCore.QThread):
     done = QtCore.Signal(object)
     message = QtCore.Signal(str)
 
-    def __init__(self, project):
+    def __init__(self, project, estimate_only=False):
         super().__init__()
         self.project = project
+        self.estimate_only = estimate_only  # variograma/búsqueda: el modelo geológico no cambia
 
     def run(self):
         try:
-            self.project.log = self.message.emit
-            self.project.load().build()
+            p = self.project
+            p.log = self.message.emit
+            if self.estimate_only:
+                p.blocks = p.vario = p.comp = p.all_comp = p.pit = p.xval = p.sims = None
+                p.estimate()
+            else:
+                p.load().build()
             self.done.emit(None)
         except Exception as e:  # el error se muestra en la consola, la GUI sigue viva
             self.done.emit(e)
@@ -271,14 +277,15 @@ class MainWindow(QtWidgets.QMainWindow):
     def _status(self, color, text):
         self.status_dot.setText(f"<span style='color:{color}'>●</span>&nbsp; {text}")
 
-    def rebuild(self):
+    def rebuild(self, estimate_only=False):
         if self.project is None or (self._thread is not None and self._thread.isRunning()):
             return
         self.setWindowTitle(f"GeoForm — {self.project.cfg['name']}")
         self.chip.setText(self.project.cfg["name"])
         self._status(theme.AMBER, "Calculando…")
-        self.overlay.show_over("Interpolando contactos, fallas e intrusivos y estimando leyes por kriging.")
-        self._thread = BuildThread(self.project)
+        self.overlay.show_over("Estimando leyes por kriging con el variograma y la búsqueda elegidos." if estimate_only
+                               else "Interpolando contactos, fallas e intrusivos y estimando leyes por kriging.")
+        self._thread = BuildThread(self.project, estimate_only)
         self._thread.message.connect(self.log)
         self._thread.message.connect(self.overlay.msg.setText)
         self._thread.done.connect(self._built)
@@ -604,8 +611,11 @@ class MainWindow(QtWidgets.QMainWindow):
             elif it.layout():
                 MainWindow._clear(it.layout())
 
+    MODELS = {"spherical": "Esférico", "exponential": "Exponencial", "gaussian": "Gaussiano",
+              "hole_effect": "Efecto hoyo"}
+
     def _fill_variogram(self):
-        from .estimation import spherical
+        from .estimation import experimental_variogram
 
         v, p = self.project.vario, self.project
         lay = self.vario_tab.layout()
@@ -613,35 +623,132 @@ class MainWindow(QtWidgets.QMainWindow):
         if v is None:
             lay.addWidget(QtWidgets.QLabel("Sin leyes o sin dominio de estimación definido.", objectName="Muted"))
             return
+        vc, sc = p.cfg["variogram"], p.cfg["search"]
+        r3 = v.range_major * v.aniso_ratios  # alcances (mayor, semi-mayor, menor) en m
         kpis = QtWidgets.QHBoxLayout()
         kpis.setSpacing(12)
-        for lab, val, sub in [("Modelo", "Esférico", f"{p.cfg['element']} en {p.cfg['domain']}"),
+        for lab, val, sub in [("Modelo", self.MODELS[v.model_type], f"{p.cfg['element']} en {p.cfg['domain']} · "
+                               f"{'manual' if vc['mode'] == 'manual' else 'ajuste automático'}"),
                               ("Nugget", f"{v.nugget:.3f}", f"{v.nugget / v.sill:.0%} del sill"),
                               ("Sill", f"{v.sill:.3f}", f"varianza {v.var:.3f}"),
-                              ("Alcance horizontal", f"{v.range_h:.0f} m", "dirección horizontal"),
-                              ("Alcance vertical", f"{v.range_v:.0f} m", f"anisotropía {v.range_v / v.range_h:.2f}")]:
+                              ("Alcances", " / ".join(f"{r:.0f}" for r in r3) + " m", "mayor / semi-mayor / menor"),
+                              ("Orientación", f"{vc['bearing']:.0f}° / {vc['plunge']:.0f}° / {vc['dip']:.0f}°",
+                               "azimut / inmersión / giro")]:
             kpis.addWidget(card(lab, val, sub))
         lay.addLayout(kpis)
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(16)
+        row.addWidget(self._vario_editor(v, vc, sc))
+
         fig, canvas = self._figure(10, 5.5)
         ax = fig.add_subplot(111)
-        for (h, g, n), lab, col, r in [(v.horiz, "Horizontal", theme.SERIES[0], v.range_h),
-                                       (v.vert, "Vertical", theme.SERIES[2], v.range_v),
-                                       (v.omni, "Omnidireccional", theme.TEXT3, None)]:
-            if not len(h):
-                continue
-            ax.scatter(h, g, s=16 + 90 * n / n.max(), color=col, alpha=0.85, edgecolors="none", label=f"{lab} · experimental", zorder=3)
-            if r:
-                hh = np.linspace(0, max(h.max(), r) * 1.1, 300)
-                ax.plot(hh, spherical(hh, v.nugget, v.sill, r), color=col, label=f"{lab} · modelo ({r:.0f} m)", zorder=2)
-                ax.axvline(r, color=col, lw=1, ls=(0, (2, 4)), alpha=0.6)
+        xyz, vals = p.comp
+        hmax = 0.0
+        for k, (lab, col) in enumerate([("Mayor", theme.SERIES[0]), ("Semi-mayor", theme.SERIES[1]),
+                                        ("Menor", theme.SERIES[2])]):
+            lag = v.lag * min(1.0, max(v.aniso_ratios[k], 0.5))  # eje corto: lags más finos
+            h, g, n = experimental_variogram(xyz, vals, lag, n_lags=12 if k < 2 else 16, direction=v.rotation_matrix[k])
+            if len(h):
+                ax.scatter(h, g, s=12 + 70 * n / n.max(), color=col, alpha=0.8, edgecolors="none", zorder=3,
+                           label=f"{lab} · experimental")
+                hmax = max(hmax, h.max())
+            hh = np.linspace(0, max(hmax, r3[0]) * 1.1, 300)
+            ax.plot(hh, (v.nugget + (v.sill - v.nugget) * v._single_model(hh, r3[k])) * (hh > 0), color=col, zorder=2,
+                    label=f"{lab} · modelo ({r3[k]:.0f} m)")
+            ax.axvline(r3[k], color=col, lw=1, ls=(0, (2, 4)), alpha=0.6)
+        h, g, n = v.omni  # en el espacio del variograma: distancias equivalentes sobre el eje mayor
+        ax.scatter(h, g, s=12 + 70 * n / n.max(), color=theme.TEXT3, alpha=0.85, edgecolors="none", marker="D",
+                   zorder=3, label="Omnidireccional (espacio isótropo)")
         ax.axhline(v.var, color=theme.TEXT2, lw=1, ls=(0, (1, 3)), label="Varianza")
         ax.set_xlabel("Distancia h (m)")
         ax.set_ylabel("γ(h)")
-        ax.set_title("Semivariograma experimental y modelo ajustado")
-        ax.set_xlim(left=0)
+        ax.set_title(f"Experimental y modelo {self.MODELS[v.model_type].lower()} por eje")
+        ax.set_xlim(0, max(hmax, r3[0]) * 1.1)
         ax.set_ylim(bottom=0)
-        ax.legend(loc="lower right", ncols=2)
-        lay.addWidget(canvas, 1)
+        ax.legend(loc="lower right", ncols=2, fontsize=8)
+        row.addWidget(canvas, 1)
+        lay.addLayout(row, 1)
+
+    def _vario_editor(self, v, vc, sc):
+        """Panel de edición del variograma y la búsqueda; «Aplicar» guarda en cfg y re-estima."""
+        w = QtWidgets.QWidget()
+        w.setFixedWidth(300)
+        f = QtWidgets.QFormLayout(w)
+        f.setContentsMargins(0, 0, 0, 0)
+        f.setVerticalSpacing(6)
+
+        def spin(val, lo, hi, dec=2, step=1.0, suffix=""):
+            s = QtWidgets.QDoubleSpinBox(minimum=lo, maximum=hi, decimals=dec, singleStep=step, suffix=suffix)
+            s.setValue(val)
+            return s
+
+        f.addRow(QtWidgets.QLabel("VARIOGRAMA", objectName="SectionTitle"))
+        mode = QtWidgets.QComboBox()
+        mode.addItem("Ajuste automático", "auto")
+        mode.addItem("Manual", "manual")
+        mode.setCurrentIndex(mode.findData(vc["mode"]))
+        model = QtWidgets.QComboBox()
+        for k, lab in self.MODELS.items():
+            model.addItem(lab, k)
+        model.setCurrentIndex(model.findData(vc["model"]))
+        nug = spin(v.nugget, 0, 1e6, 4, 0.01)
+        sill = spin(v.sill, 1e-6, 1e6, 4, 0.01)
+        rng = spin(v.range_major, 1, 1e5, 0, 5, " m")
+        semi = spin(vc["ratios"][0], 0.01, 1, 2, 0.05)
+        minor = spin(vc["ratios"][1], 0.01, 1, 2, 0.05)
+        bearing = spin(vc["bearing"], 0, 360, 1, 5, "°")
+        plunge = spin(vc["plunge"], -90, 90, 1, 5, "°")
+        dip = spin(vc["dip"], -90, 90, 1, 5, "°")
+        manual_only = (nug, sill, rng)
+        for s in manual_only:
+            s.setToolTip("En modo automático muestra el valor ajustado; elige «Manual» para fijarlo")
+        mode.currentIndexChanged.connect(lambda _: [s.setEnabled(mode.currentData() == "manual") for s in manual_only])
+        mode.currentIndexChanged.emit(mode.currentIndex())
+        semi.setToolTip("Alcance semi-mayor / mayor (1 = isótropo)")
+        minor.setToolTip("Alcance menor / mayor (1 = isótropo)")
+        bearing.setToolTip("Azimut del eje mayor desde el norte")
+        plunge.setToolTip("Inmersión del eje mayor (positiva hacia abajo)")
+        dip.setToolTip("Giro del eje semi-mayor alrededor del mayor")
+        for lab, wid in [("Modo", mode), ("Modelo", model), ("Nugget", nug), ("Meseta (sill)", sill),
+                         ("Alcance mayor", rng), ("Semi-mayor / mayor", semi), ("Menor / mayor", minor),
+                         ("Azimut eje mayor", bearing), ("Inmersión", plunge), ("Giro (dip)", dip)]:
+            f.addRow(lab, wid)
+        f.addRow(QtWidgets.QLabel("BÚSQUEDA · ORIENTADA COMO EL VARIOGRAMA", objectName="SectionTitle",
+                                  wordWrap=True))
+        smin = QtWidgets.QSpinBox(minimum=1, maximum=100, value=sc["min"])
+        smax = QtWidgets.QSpinBox(minimum=1, maximum=200, value=sc["max"])
+        radii = [spin(r if r < 1e9 else 0, 0, 1e5, 0, 10, " m") for r in (sc["radii"] or (0, 0, 0))]
+        for s in radii:
+            s.setSpecialValueText("sin límite")
+            s.setToolTip("0 = sin límite de radio en este eje")
+        for lab, wid in [("Mínimo de muestras", smin), ("Máximo de muestras", smax), ("Radio mayor", radii[0]),
+                         ("Radio semi-mayor", radii[1]), ("Radio menor", radii[2])]:
+            f.addRow(lab, wid)
+        smin.setToolTip("Un bloque con menos muestras dentro del elipsoide queda sin estimar")
+
+        def apply():
+            if mode.currentData() == "manual" and nug.value() >= sill.value():
+                QtWidgets.QMessageBox.warning(self, "GeoForm", "El nugget debe ser menor que la meseta.")
+                return
+            if smin.value() > smax.value():
+                QtWidgets.QMessageBox.warning(self, "GeoForm", "El mínimo de muestras supera al máximo.")
+                return
+            man = mode.currentData() == "manual"
+            self.project.cfg["variogram"] = {
+                "mode": mode.currentData(), "model": model.currentData(),
+                "nugget": nug.value() if man else None, "sill": sill.value() if man else None,
+                "range": rng.value() if man else None, "ratios": [semi.value(), minor.value()],
+                "bearing": bearing.value(), "plunge": plunge.value(), "dip": dip.value()}
+            r = [s.value() for s in radii]
+            self.project.cfg["search"] = {"min": smin.value(), "max": smax.value(),
+                                          "radii": [x or 1e9 for x in r] if any(r) else None}  # 0 = sin límite
+            self.log(f"Variograma {self.project.cfg['variogram']} · búsqueda {self.project.cfg['search']}")
+            self.rebuild(estimate_only=True)
+
+        ok = QtWidgets.QPushButton("Aplicar y re-estimar", objectName="Primary")
+        ok.clicked.connect(apply)
+        f.addRow(ok)
+        return w
 
     def _fill_report(self):
         p = self.project

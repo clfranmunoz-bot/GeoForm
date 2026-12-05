@@ -33,13 +33,18 @@ def domain_composites(collars, surveys, intervals, assays, domain=None, length=1
 
 
 def experimental_variogram(xyz, vals, lag, n_lags=12, direction=None, tol=22.5):
-    """Semivariograma experimental. direction=None omni | 'horizontal' | 'vertical'.
+    """Semivariograma experimental. direction=None omni | 'horizontal' | 'vertical' | vector 3D (eje, p. ej.
+    una fila de Variogram.rotation_matrix): pares a menos de `tol` grados de esa dirección.
     -> (h medio, gamma, n pares) por lag (lags vacíos descartados)."""
     from scipy.spatial.distance import pdist
 
     d = pdist(xyz)
     g = 0.5 * pdist(vals[:, None], "sqeuclidean")
-    if direction:
+    if direction is not None and not isinstance(direction, str):
+        u = np.asarray(direction, float) / np.linalg.norm(direction)
+        keep = pdist((xyz @ u)[:, None]) >= np.cos(np.radians(tol)) * d  # |par·u| = d cos(ángulo)
+        d, g = d[keep], g[keep]
+    elif direction:
         dz = pdist(xyz[:, 2:3])
         ang = np.degrees(np.arcsin(np.clip(dz / np.maximum(d, 1e-9), 0, 1)))  # desde la horizontal
         keep = ang <= tol if direction == "horizontal" else ang >= 90 - tol
@@ -104,13 +109,15 @@ class Variogram:
     Anisotropía 3D: matriz de rotación (bearing, plunge, dip) + alcances (major, semi-major, minor)
     Modelos anidados: suma de múltiples estructuras + nugget."""
 
-    def __init__(self, xyz, vals, lag=None, n_structures=1, model="spherical", 
-                 bearing=0.0, plunge=0.0, dip=0.0, aniso_ratios=(1.0, 1.0, 1.0)):
+    def __init__(self, xyz, vals, lag=None, n_structures=1, model="spherical",
+                 bearing=0.0, plunge=0.0, dip=0.0, aniso_ratios=(1.0, 1.0, 1.0), manual=None):
+        """manual = (nugget, meseta total, alcance mayor): manda sobre el ajuste (modo manual)."""
         self.var = float(np.var(vals))
         self.model_type = model
         ext = float(np.ptp(xyz, axis=0).max())
         self.lag = lag or ext / 15
         self.n_structures = max(1, n_structures)
+        self.bearing, self.plunge, self.dip = bearing, plunge, dip
         
         # Anisotropía 3D completa: rotación + escalado
         self.rotation_matrix = self._build_rotation_matrix(bearing, plunge, dip)
@@ -125,7 +132,14 @@ class Variogram:
         
         # Ajustar modelo anidado
         self.structures = self._fit_nested(*self.omni)
-        
+        if manual is not None:  # vacío (None) = el valor ajustado
+            n0, s0, r0 = self.structures[0]
+            nug, sill, rng = (float(m if m is not None else f) for m, f in zip(manual, (n0, n0 + s0, r0)))
+            if not (0 <= nug < sill and rng > 0):
+                raise ValueError(f"Variograma manual inválido: nugget {nug:g}, meseta {sill:g}, alcance {rng:g} "
+                                 "(se pide 0 ≤ nugget < meseta y alcance > 0)")
+            self.structures = [(nug, sill - nug, rng)]  # (nugget, meseta parcial, alcance)
+
         # Parámetros principales (primera estructura)
         self.nugget = self.structures[0][0] if self.structures else 0.0
         self.sill = sum(s[1] for s in self.structures) + self.nugget
@@ -140,26 +154,22 @@ class Variogram:
         self.aniso_3d = self.aniso_ratios / self.aniso_ratios.max()
 
     def _build_rotation_matrix(self, bearing, plunge, dip):
-        """Construye matriz de rotación 3x3 a partir de ángulos de Euler (grados).
-        bearing: azimuth del eje mayor (0=N, 90=E)
-        plunge: buzamiento del eje mayor
-        dip: rotación alrededor del eje mayor"""
+        """Matriz 3x3 cuyas filas son los ejes (mayor, semi-mayor, menor) en coords. del motor
+        (z = profundidad): xyz @ R.T da las coordenadas sobre esos ejes. Misma convención que
+        geomodel.aniso_matrix. bearing: azimut del eje mayor (0 = N, 90 = E); plunge: inmersión
+        del eje mayor hacia abajo; dip: giro del semi-mayor alrededor del eje mayor (grados)."""
         from math import cos, sin, radians
         b, p, d = map(radians, (bearing, plunge, dip))
-        
-        # Rotación Z (bearing) -> Y (plunge) -> X (dip)
-        Rb = np.array([[cos(b), -sin(b), 0], [sin(b), cos(b), 0], [0, 0, 1]])
-        Rp = np.array([[cos(p), 0, sin(p)], [0, 1, 0], [-sin(p), 0, cos(p)]])
-        Rd = np.array([[1, 0, 0], [0, cos(d), -sin(d)], [0, sin(d), cos(d)]])
-        
-        return Rb @ Rp @ Rd
+        u = np.array([sin(b) * cos(p), cos(b) * cos(p), sin(p)])
+        v0 = np.array([cos(b), -sin(b), 0.0])  # horizontal, perpendicular al mayor
+        w0 = np.cross(u, v0)
+        v = cos(d) * v0 + sin(d) * w0
+        return np.array([u, v, np.cross(u, v)])
 
     def _transform_coords(self, xyz):
         """Transforma coordenadas a espacio isótropo (rotación + escalado anisotrópico)."""
-        # Rotar
-        xyz_r = xyz @ self.rotation_matrix.T
-        # Escalar por ratios anisotrópicos
-        return xyz_r / self.aniso_ratios
+        from .kriging import _transform_aniso
+        return _transform_aniso(np.asarray(xyz, float), self.rotation_matrix, self.aniso_ratios)
 
     def _inverse_transform_coords(self, xyz_a):
         """Transforma de espacio anisotrópico a coordenadas reales."""
@@ -245,10 +255,13 @@ class Variogram:
                 f"major={self.range_major:.0f} m, ratios={self.aniso_ratios}")
 
 
-def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10.0), vario=None, method="kriging"):
+def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10.0), vario=None, method="kriging",
+                       search=None):
     """Bloques regulares dentro del sólido `domain` del GeoModel, estimados con
     los compósitos del dominio (hole_ids: sondaje de cada compósito, para clasificar).
-    -> pv.ImageData con cell_data 'grade' (NaN fuera)."""
+    search = {min, max, radii} (project.DEFAULTS["search"]): en kriging, un bloque con menos de `min`
+    compósitos dentro del elipsoide `radii` (orientado como el variograma) queda NaN y sin clase.
+    -> pv.ImageData con cell_data 'grade' (NaN fuera o sin estimar)."""
     import pyvista as pv
 
     from .kriging import idw
@@ -264,7 +277,9 @@ def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10
     grade = np.full(len(centers), np.nan)
     if method == "kriging":
         kw = vario.kriging_kwargs() if vario is not None else {}
-        grade[mask] = ordinary_kriging_3d(xyz, vals, centers[mask], n_neighbors=24, **kw)
+        s = search or {"min": 1, "max": 24, "radii": None}
+        grade[mask] = ordinary_kriging_3d(xyz, vals, centers[mask], n_neighbors=s["max"], min_samples=s["min"],
+                                          search_radii=s["radii"], **kw)
     elif method == "nearest":  # vecino más cercano (polígonos 3D): sin suavizado, referencia de sesgo
         from scipy.spatial import cKDTree
         grade[mask] = vals[cKDTree(xyz).query(centers[mask])[1]]
@@ -272,7 +287,7 @@ def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10
         grade[mask] = idw(xyz, vals, centers[mask], n_neighbors=12)
     vox.cell_data["grade"] = grade
     vox.cell_data["domain"] = mask.astype(np.uint8)
-    vox.cell_data["class"] = classify(xyz, vals, hole_ids, centers, mask, vario, n=3, n_holes=5, k=3)
+    vox.cell_data["class"] = classify(xyz, vals, hole_ids, centers, mask & np.isfinite(grade), vario, n=3, n_holes=5, k=3)
     return vox
 
 
@@ -513,7 +528,48 @@ def demo():
     assert abs(np.median(sims[1:]) - np.median(vals[:300])) < 0.5 * vals.std(), np.median(sims)
     assert abs(sims[0].mean() - vals[0]) < 0.5 * vals.std(), (sims[0].mean(), vals[0])
 
-    print(f"estimation: OK  {v}")
+    # anisotropía (rotation_matrix + aniso_ratios): campo continuo a lo largo del azimut 30° y corto
+    # en perpendicular; bien orientado mejora la validación cruzada y girado 90° la empeora
+    r2 = np.random.default_rng(5)
+    b = np.radians(30)
+    u, w = np.array([np.sin(b), np.cos(b), 0]), np.array([np.cos(b), -np.sin(b), 0])
+    ax = np.column_stack([r2.uniform(0, 400, 500), r2.uniform(0, 400, 500), r2.uniform(0, 40, 500)])
+    cc = np.column_stack([r2.uniform(-100, 500, (80, 2)), r2.uniform(0, 40, 80)])
+    d = ax[:, None] - cc[None]
+    av = (r2.normal(0, 1, 80) * np.exp(-((d @ u) ** 2 / (2 * 90.0 ** 2) + (d @ w) ** 2 / (2 * 12.0 ** 2)
+                                         + d[..., 2] ** 2 / (2 * 30.0 ** 2)))).sum(1)
+    rmse = {k: cross_validate(ax, av, Variogram(ax, av, **kw), n=200)[2]["RMSE"]
+            for k, kw in [("iso", {}), ("bien", dict(bearing=30, aniso_ratios=(1, 0.15, 0.4))),
+                          ("girado", dict(bearing=120, aniso_ratios=(1, 0.15, 0.4)))]}
+    assert rmse["bien"] < 0.7 * rmse["iso"] and rmse["girado"] > 1.5 * rmse["bien"], rmse
+    ga = Variogram(ax, av, bearing=30, aniso_ratios=(1, 0.15, 0.4))
+    assert np.allclose(ga.rotation_matrix[0], u) and np.allclose(ga.rotation_matrix @ ga.rotation_matrix.T, np.eye(3))
+
+    # búsqueda: mínimo alto + radio chico deja bloques sin estimar (NaN); radio enorme no
+    tg = np.column_stack([r2.uniform(0, 400, 300), r2.uniform(0, 400, 300), r2.uniform(0, 40, 300)])
+    kw = ga.kriging_kwargs()
+    small = ordinary_kriging_3d(ax, av, tg, n_neighbors=24, min_samples=8, search_radii=(60, 25, 20), **kw)
+    big = ordinary_kriging_3d(ax, av, tg, n_neighbors=24, min_samples=8, search_radii=(1e6, 1.5e5, 4e5), **kw)
+    _, var = ordinary_kriging_3d_variance(ax, av, tg, n_neighbors=24, min_samples=8, search_radii=(60, 25, 20), **kw)
+    assert 0 < np.isnan(small).sum() < len(tg) and np.isfinite(big).all(), (np.isnan(small).sum(), np.isnan(big).sum())
+    assert np.array_equal(np.isnan(var), np.isnan(small))
+    assert np.allclose(big, ordinary_kriging_3d(ax, av, tg, n_neighbors=24, **kw))  # elipsoide enorme con las razones del variograma = vecinos de siempre
+
+    # modo manual: nugget, meseta y alcance del usuario llegan intactos al kriging
+    mv = Variogram(ax, av, model="exponential", bearing=30, plunge=10, dip=5, aniso_ratios=(1, 0.5, 0.25),
+                   manual=(0.05, 0.9, 77.0))
+    k = mv.kriging_kwargs()
+    assert (k["nugget"], k["sill"], k["range_"], k["model_type"]) == (0.05, 0.9, 77.0, "exponential"), k
+    assert np.array_equal(k["aniso_ratios"], [1, 0.5, 0.25]) and np.array_equal(
+        k["rotation_matrix"], mv._build_rotation_matrix(30, 10, 5)), k
+    try:
+        Variogram(ax, av, manual=(1.0, 0.5, 50.0))
+        raise AssertionError("nugget > meseta debe fallar")
+    except ValueError:
+        pass
+
+    print(f"estimation: OK  {v}\n  validación cruzada RMSE: isótropo {rmse['iso']:.3f}, bien orientado "
+          f"{rmse['bien']:.3f}, girado 90° {rmse['girado']:.3f}; búsqueda chica: {np.isnan(small).sum()} sin estimar")
 
 
 if __name__ == "__main__":
