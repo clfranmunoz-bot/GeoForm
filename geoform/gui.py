@@ -632,9 +632,12 @@ class MainWindow(QtWidgets.QMainWindow):
                          ("Ley media", f"{g.mean():.3f} {p.cfg['unit']}"), ("Ley máx.", f"{g.max():.3f} {p.cfg['unit']}"),
                          ("Nugget", f"{p.vario.nugget:.4f}"), ("Alcance H/V", f"{p.vario.range_h:.0f} / {p.vario.range_v:.0f} m")])
         elif key.startswith("fault:"):
+            from .geomodel import fault_throw
             f = p.cfg["faults"][int(key[6:])]
             info = rows([("Manteo", f"{f['dip']:.0f}°"), ("Dir. manteo", f"{f['dip_direction']:.0f}°"),
-                         ("Punto", ", ".join(f"{c:.0f}" for c in f["point"]))])
+                         ("Punto", ", ".join(f"{c:.0f}" for c in f["point"]))]
+                        + [(f"Salto {k}", "no lo desplaza" if v is None else f"{v[0]:.1f} m (RIQ {v[1]:.1f} m, {v[2]} col.)")
+                           for k, v in fault_throw(p.model, int(key[6:])).items()])
         self.prop_info.setText(info)
 
     def _tree_menu(self, pos):
@@ -1387,8 +1390,11 @@ class ParametersDialog(QtWidgets.QDialog):
         f.addRow(QtWidgets.QLabel("AGRUPAR LITOLOGÍAS · escribe el mismo grupo en varios códigos (vacío = sin agrupar)",
                                   objectName="SectionTitle", wordWrap=True))
         f.addRow(self.groups)
-        self.faults = QtWidgets.QTableWidget(0, 6)
-        self.faults.setHorizontalHeaderLabels(["Nombre", "X", "Y", "Elev", "Dir. manteo", "Manteo"])
+        self.faults = QtWidgets.QTableWidget(0, 7)
+        self.faults.setHorizontalHeaderLabels(["Nombre", "X", "Y", "Elev", "Dir. manteo", "Manteo", "Afecta a"])
+        self.faults.horizontalHeaderItem(6).setToolTip(
+            "Unidades que la falla desplaza, separadas por coma (vacío = todas). Las demás quedan continuas "
+            "a través de ella, p. ej. una cobertura depositada después de la falla. Intrusivos y vetas no se desplazan")
         self.faults.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
         for fl in project.cfg["faults"]:
             self._add_fault(fl)
@@ -1510,6 +1516,7 @@ class ParametersDialog(QtWidgets.QDialog):
         for j, v in enumerate([fl["name"], *fl["point"], fl["dip_direction"], fl["dip"]]):
             self.faults.setItem(r, j, QtWidgets.QTableWidgetItem(f"{v:.1f}" if j else str(v)))
         self.faults.item(r, 0).setData(QtCore.Qt.UserRole, fl.get("points") or [])  # viaja con la fila
+        self.faults.setItem(r, 6, QtWidgets.QTableWidgetItem(", ".join(fl.get("affects") or [])))
 
     def _fault_points(self):
         r = self.faults.currentRow()
@@ -1548,6 +1555,9 @@ class ParametersDialog(QtWidgets.QDialog):
                                 "dip_direction": float(v[4]), "dip": float(v[5])})
             if self.faults.item(r, 0).data(QtCore.Qt.UserRole):  # sin puntos no se escribe la clave
                 c["faults"][-1]["points"] = self.faults.item(r, 0).data(QtCore.Qt.UserRole)
+            aff = [n for u in self.faults.item(r, 6).text().split(",") if u.strip() for n in regroup(u.strip())]
+            if aff:  # vacío = todas: no se escribe la clave
+                c["faults"][-1]["affects"] = list(dict.fromkeys(aff))
         c["domain"] = None if self.domain.currentIndex() == 0 else regroup(self.domain.currentText())[0]
         c["element"] = self.element.text()
         c["cell"], c["composite"] = self.cell.value(), self.comp.value()
