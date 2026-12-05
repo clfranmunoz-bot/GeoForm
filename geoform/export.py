@@ -60,14 +60,17 @@ def write_block_csv(project, path):
     grade = b.cell_data["grade"]
     lith = project.model.label_at(centers)
     sx, sy, sz = project.cfg["block"]
+    ind = project.indicator_probs()  # kriging de indicadores: una columna prob_<corte> por corte (sin cortes, nada)
     with open(path, "w", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["X", "Y", "Z", "DX", "DY", "DZ", "LITO", project.cfg["element"], "DENSIDAD"])
-        for (x, y, z), k, g in zip(centers, lith, grade):
+        w.writerow(["X", "Y", "Z", "DX", "DY", "DZ", "LITO", project.cfg["element"], "DENSIDAD"]
+                   + [f"prob_{c:g}" for c, _ in ind])
+        for i, ((x, y, z), k, g) in enumerate(zip(centers, lith, grade)):
             if k < 0 or not np.isfinite(g):
                 continue
             u = project.units[k]
-            w.writerow([f"{x:.2f}", f"{y:.2f}", f"{-z:.2f}", sx, sy, sz, u, f"{g:.4f}", project.density(u)])
+            w.writerow([f"{x:.2f}", f"{y:.2f}", f"{-z:.2f}", sx, sy, sz, u, f"{g:.4f}", project.density(u)]
+                       + [f"{q[i]:.4f}" for _, q in ind])
     return path
 
 
@@ -101,6 +104,7 @@ def write_block_parquet(project, path):
         project.cfg["element"]: grade[mask],
         "CLASS": cls[mask],  # 1=Medido, 2=Indicado, 3=Inferido
         "DENSIDAD": [project.density(project.units[k]) for k in lith[mask]],
+        **{f"prob_{c:g}": q[mask] for c, q in project.indicator_probs()},
     })
     
     # Metadatos del proyecto

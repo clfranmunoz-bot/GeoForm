@@ -230,14 +230,22 @@ class Project:
         """Kriging de indicadores en los bloques del dominio: cell_data 'prob_<corte>' = P(ley ≥ corte) por cada corte
         de cfg["indicator_cutoffs"] (vacío = nada). Usa las leyes sin top-cut: el indicador no lo necesita y un corte
         sobre el top-cut daría 0 en todo."""
-        from .estimation import indicator_kriging
+        from .estimation import indicator_kriging, order_relations
 
         b = self.blocks
         m = b.cell_data["domain"] > 0
         centers = np.asarray(b.cell_centers().points)[m]
-        for c in self.cfg["indicator_cutoffs"]:
-            p = np.full(b.n_cells, np.nan)
-            p[m] = indicator_kriging(self.comp[0], self.comp_raw, centers, c, self.vario, self.cfg["search"])
+        cuts = sorted(set(self.cfg["indicator_cutoffs"]))  # la corrección de orden pide cortes crecientes
+        raw = np.full((b.n_cells, len(cuts)), np.nan)
+        for j, c in enumerate(cuts):
+            raw[m, j] = indicator_kriging(self.comp[0], self.comp_raw, centers, c, self.vario, self.cfg["search"])
+        fixed = order_relations(raw)
+        if len(cuts) > 1:
+            d = np.abs(fixed - raw)
+            self.log(f"Relaciones de orden entre cortes: {int((np.nan_to_num(d) > 0).any(axis=1).sum())} bloques "
+                     f"corregidos, corrección máxima {np.nanmax(d, initial=0):.3f}")
+        for j, c in enumerate(cuts):
+            p = fixed[:, j].copy()  # columna contigua para VTK
             b.cell_data[f"prob_{c:g}"] = p
             self.log(f"Kriging de indicadores {self.cfg['element']} ≥ {c:g}: probabilidad media {np.nanmean(p):.2f}")
 
@@ -552,6 +560,30 @@ def demo():
         assert Project.open(fh.name).cfg["fault_filter"] == 3.0
     rep = p.report()
     assert "FALLAS" in rep and "Techo Sedimentario" in rep, rep
+    # kriging de indicadores: orden entre cortes y columnas prob_<corte> en el CSV de bloques (2026-12-05)
+    import csv
+
+    from .export import write_block_csv
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(write_block_csv(p, os.path.join(tmp, "sin.csv")), newline="") as fh:
+            assert next(csv.reader(fh)) == ["X", "Y", "Z", "DX", "DY", "DZ", "LITO", "Cu", "DENSIDAD"]  # como antes
+        p.cfg["indicator_cutoffs"] = [1.0, 0.5]  # desordenados a propósito: se corrigen ordenados, el cfg no cambia
+        p.indicators()
+        assert p.cfg["indicator_cutoffs"] == [1.0, 0.5]
+        pr = np.column_stack([p.blocks.cell_data["prob_0.5"], p.blocks.cell_data["prob_1"]])
+        gk = p.blocks.cell_data["grade"]
+        assert np.isfinite(pr[np.isfinite(gk)]).all() and np.nanmin(pr) >= 0 and np.nanmax(pr) <= 1
+        assert (pr[np.isfinite(gk), 0] >= pr[np.isfinite(gk), 1]).all()  # P(≥ 0,5) ≥ P(≥ 1) en cada bloque
+        with open(write_block_csv(p, os.path.join(tmp, "con.csv")), newline="") as fh:
+            rows = list(csv.reader(fh))
+        assert rows[0][:9] == ["X", "Y", "Z", "DX", "DY", "DZ", "LITO", "Cu", "DENSIDAD"]
+        assert sorted(rows[0][9:]) == ["prob_0.5", "prob_1"], rows[0]
+        keep = (p.model.label_at(np.asarray(p.blocks.cell_centers().points)) >= 0) & np.isfinite(gk)
+        for col in ("prob_0.5", "prob_1"):
+            v = np.array([float(r[rows[0].index(col)]) for r in rows[1:]])
+            assert len(v) == keep.sum() and np.allclose(v, p.blocks.cell_data[col][keep], atol=5e-5), col
+        p.cfg["indicator_cutoffs"] = []
     print(f"project: OK  borde blando {nb} 30 m: ley media de bloques {np.nanmean(g):.3f} -> {soft_mean:.3f}\n"
           + rep)
 

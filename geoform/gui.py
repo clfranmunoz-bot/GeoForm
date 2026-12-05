@@ -11,6 +11,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from pyvistaqt import QtInteractor
 
 from . import scene, theme
+from .estimation import parse_cutoffs
 from .project import Project
 from .scene import DEFAULT_ON
 
@@ -1475,9 +1476,11 @@ class ParametersDialog(QtWidgets.QDialog):
         self.method.setToolTip("Kriging ordinario, inverso de la distancia, vecino más cercano o kriging simple "
                                "(media conocida = media de los compósitos del dominio)")
         f.addRow("Método de estimación", self.method)
-        self.ind_cutoffs = QtWidgets.QLineEdit(", ".join(f"{x:g}" for x in project.cfg["indicator_cutoffs"]))
-        self.ind_cutoffs.setToolTip("Leyes de corte del kriging de indicadores: «0.5, 1» o «0,5; 1». Una capa "
-                                    "«Probabilidad ≥ corte» y una fila en el reporte por corte. Vacío = no calcular")
+        self.ind_cutoffs = QtWidgets.QLineEdit("; ".join(f"{x:g}" for x in project.cfg["indicator_cutoffs"]))
+        self.ind_cutoffs.setToolTip("Leyes de corte del kriging de indicadores, separadas por «;» o espacios: «0.5; 1» "
+                                    "o «0,5; 1» (coma o punto decimal; «0,5» es un solo corte). Una coma seguida de "
+                                    "espacio también separa («0.5, 1»). Una capa «Probabilidad ≥ corte» y una fila en "
+                                    "el reporte por corte. Vacío = no calcular")
         f.addRow("Cortes de indicador", self.ind_cutoffs)
         self.sims = QtWidgets.QSpinBox(minimum=0, maximum=200, value=project.cfg["simulations"])
         self.sims.setToolTip("Realizaciones de simulación gaussiana secuencial (0 = no simular); "
@@ -1588,11 +1591,11 @@ class ParametersDialog(QtWidgets.QDialog):
         c["mesh_refinement"] = self.mesh_ref.value()
         c["method"] = self.method.currentData() or self.method.currentText()
         t = self.ind_cutoffs.text()
-        try:  # «0.5, 1» o, con punto y coma entre cortes, coma decimal «0,5; 1»
-            c["indicator_cutoffs"] = [float(x.replace(",", ".")) for x in t.split(";" if ";" in t else ",") if x.strip()]
+        try:  # «0.5; 1», «0,5; 1», «0.5 1» o el formato antiguo «0.5, 1» (ver estimation.parse_cutoffs)
+            c["indicator_cutoffs"] = parse_cutoffs(t)
         except ValueError:  # texto que no es una lista de números: se conservan los cortes anteriores
             QtWidgets.QMessageBox.warning(self, "GeoForm", f"Cortes de indicador no válidos: «{t}». "
-                                                           "Escribe p. ej. «0.5, 1» o «0,5; 1».")
+                                                           "Escribe p. ej. «0.5; 1» o «0,5; 1».")
         c["drift"] = self.drift.currentText()
         r = [float(x) for x in self.ratios.text().replace(";", ",").split(",") if x.strip()]
         c["anisotropy"] = {"bearing": self.bearing.value(), "plunge": self.plunge.value(),
