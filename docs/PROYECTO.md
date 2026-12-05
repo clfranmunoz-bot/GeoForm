@@ -129,6 +129,8 @@ Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cá
 ## Bitácora automática
 Cada push a `main` agrega aquí una línea (GitHub Action `.github/workflows/nota.yml`), lo haga quien lo haga. Los pendientes y la bitácora de arriba los actualiza a mano quien cambie el proyecto (ver `AGENTS.md`).
 <!-- commits -->
+- 2026-12-05 · clfranmunoz-bot · `5933706` Merge pull request #5 from clfranmunoz-bot/ajuste/filtro-falla
+- 2026-12-05 · clmun · `034b498` Activa el filtro de contactos junto a fallas (fault_filter 3 m por defecto)
 - 2026-12-05 · clfranmunoz-bot · `18247ba` Merge pull request #4 from clfranmunoz-bot/craft/tanda-2
 - 2026-12-05 · clmun · `1001ab1` Documenta los parámetros de la tanda 2 y rotula el kriging simple en el informe
 - 2026-12-05 · clmun · `c27cce7` Une el informe técnico en PDF y HTML
