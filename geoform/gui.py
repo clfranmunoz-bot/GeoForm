@@ -198,6 +198,8 @@ class MainWindow(QtWidgets.QMainWindow):
         btn("Abrir", "open", self.open_project, "Abrir proyecto .geoform (Ctrl+O)")
         btn("Guardar", "save", self.save_project, "Guardar proyecto (Ctrl+S)")
         btn("Parámetros", "params", self.edit_parameters, "Estratigrafía, fallas, dominio y grillas")
+        btn("Validación", "drill", self.show_validation, "Validación de sondajes: solapes, huecos, sondajes sin "
+            "collar o sin survey, collars duplicados, profundidades > max_depth")
         btn("Exportar", "export", self.export, "DXF / OBJ / block model CSV / reporte")
         btn("Captura", "camera", self.screenshot, "Guardar la vista 3D como PNG")
         btn("Fondo", "iso", self._toggle_bg, "Alternar escena clara / oscura")
@@ -789,10 +791,16 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, "GeoForm", f"No se pudieron leer los datos: {e}")
             return
+        if load_first and self.project.problems:
+            self.show_validation()
         d = ParametersDialog(self.project, self)
         if d.exec():
             d.apply()
             self.rebuild()
+
+    def show_validation(self):
+        if self.project is not None and hasattr(self.project, "problems"):
+            ValidationDialog(self.project.problems, self).exec()
 
     def export(self):
         if self.project is None or self.project.model is None:
@@ -853,12 +861,160 @@ class NewProjectDialog(QtWidgets.QDialog):
         bb.rejected.connect(self.reject)
         f.addRow(bb)
 
+        self.mappings = {}  # {tabla: {columna: campo}} elegido en el asistente
+
     def _ok(self):
-        if all(self.edits[k].text() for k in ("collars", "surveys", "intervals")):
+        """Asistente: un paso por tabla (collars > surveys > intervalos > leyes) con «Anterior»."""
+        from .importers.csv_importer import ImportError_
+
+        if not all(self.edits[k].text() for k in ("collars", "surveys", "intervals")):
+            return
+        files = [(k, self.edits[k].text()) for k in ("collars", "surveys", "intervals", "assays") if self.edits[k].text()]
+        k = 0
+        while 0 <= k < len(files):
+            try:
+                d = MappingStep(self, files, k, self.mappings.get(files[k][0]))
+            except (OSError, ImportError_) as e:
+                QtWidgets.QMessageBox.warning(self, "GeoForm", f"No se pudo leer el archivo: {e}")
+                return
+            if d.exec():
+                self.mappings[files[k][0]] = d.mapping()
+                k += 1
+            elif d.back:
+                k -= 1
+            else:
+                return
+        if k == len(files):
             self.accept()
 
     def project(self):
-        return Project(None, name=self.name.text(), **{k: e.text() or None for k, e in self.edits.items()})
+        return Project(None, name=self.name.text(), mappings=self.mappings,
+                       **{k: e.text() or None for k, e in self.edits.items()})
+
+
+class MappingStep(QtWidgets.QDialog):
+    """Paso del asistente: vista previa del CSV y «Importar como» por columna, precargado con lo detectado
+    (alias o mapeo previo). No deja seguir si falta una columna obligatoria o un campo se repite."""
+    LABELS = {"hole_id": "Sondaje (ID)", "x": "Este (X)", "y": "Norte (Y)", "z": "Cota (Z)",
+              "max_depth": "Profundidad máxima", "depth": "Profundidad", "azimuth": "Azimut", "dip": "Inclinación (dip)",
+              "from_depth": "Desde", "to_depth": "Hasta", "lithology": "Litología", "element": "Elemento",
+              "value": "Valor"}
+    PREVIEW = 50
+
+    def __init__(self, parent, files, k, mapping=None):
+        from .importers.csv_importer import FIELDS, columns, read_csv
+
+        super().__init__(parent)
+        self.table, path = files[k]
+        self.headers, rows = read_csv(path)
+        self.back = False
+        self.setWindowTitle(f"Importar sondajes · paso {k + 1} de {len(files)}")
+        self.resize(1080, 560)
+        v = QtWidgets.QVBoxLayout(self)
+        steps = [os.path.basename(p) for _t, p in files]
+        steps[k] = f"<b>{steps[k]}</b>"
+        v.addWidget(QtWidgets.QLabel("Tablas: " + "  ›  ".join(steps)))
+        h = QtWidgets.QHBoxLayout()
+        self.preview = QtWidgets.QTableWidget(min(len(rows), self.PREVIEW), len(self.headers))
+        self.preview.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        for i, row in enumerate(rows[:self.PREVIEW]):
+            for j, val in enumerate(row[:len(self.headers)]):
+                self.preview.setItem(i, j, QtWidgets.QTableWidgetItem(val))
+        box = QtWidgets.QVBoxLayout()
+        box.addWidget(QtWidgets.QLabel(f"Vista previa · primeras {self.preview.rowCount()} filas de {len(rows)}",
+                                       objectName="Muted"))
+        box.addWidget(self.preview)
+        h.addLayout(box, 3)
+        self.cols = QtWidgets.QTableWidget(len(self.headers), 2)
+        self.cols.setHorizontalHeaderLabels(["Columna del archivo", "Importar como"])
+        self.cols.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.cols.verticalHeader().hide()
+        self.cols.verticalHeader().setDefaultSectionSize(38)  # el desplegable cabe entero
+        found = {i: f for f, i in columns(self.headers, self.table, mapping).items()}
+        self.combos = []
+        for i, name in enumerate(self.headers):
+            self.cols.setItem(i, 0, QtWidgets.QTableWidgetItem(name))
+            c = QtWidgets.QComboBox()
+            c.addItem("No importar", None)
+            for f in FIELDS[self.table]:
+                c.addItem(self.LABELS[f], f)
+            c.setCurrentIndex(max(0, c.findData(found.get(i))))
+            c.currentIndexChanged.connect(self._check)
+            self.cols.setCellWidget(i, 1, c)
+            self.combos.append(c)
+        box = QtWidgets.QVBoxLayout()
+        box.addWidget(QtWidgets.QLabel("Columnas · obligatorias en negrita", objectName="Muted"))
+        box.addWidget(self.cols)
+        self.status = QtWidgets.QLabel(wordWrap=True)
+        box.addWidget(self.status)
+        h.addLayout(box, 2)
+        v.addLayout(h, 1)
+        bb = QtWidgets.QDialogButtonBox()
+        bb.addButton("Cancelar", QtWidgets.QDialogButtonBox.RejectRole)
+        prev = bb.addButton("Anterior", QtWidgets.QDialogButtonBox.ResetRole)
+        self.next = bb.addButton("Terminar" if k == len(files) - 1 else "Siguiente", QtWidgets.QDialogButtonBox.AcceptRole)
+        prev.clicked.connect(self._back)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self._check()
+
+    def _back(self):
+        self.back = True
+        self.reject()
+
+    def _check(self):
+        from .importers.csv_importer import REQUIRED
+
+        chosen = [c.currentData() for c in self.combos]
+        missing = [self.LABELS[f] for f in REQUIRED[self.table] if f not in chosen]
+        dups = sorted({self.LABELS[f] for f in chosen if f and chosen.count(f) > 1})
+        for j, (name, f) in enumerate(zip(self.headers, chosen)):
+            it = QtWidgets.QTableWidgetItem(f"{name}\n→ {self.LABELS[f]}" if f else f"{name}\n(no se importa)")
+            font = it.font()
+            font.setBold(f in REQUIRED[self.table])
+            it.setFont(font)
+            self.preview.setHorizontalHeaderItem(j, it)
+        self.preview.resizeColumnsToContents()
+        for i, c in enumerate(self.combos):
+            font = self.cols.item(i, 0).font()
+            font.setBold(c.currentData() in REQUIRED[self.table])
+            self.cols.item(i, 0).setFont(font)
+        msg = ([f"Falta asignar: {', '.join(missing)}."] if missing else []) + \
+              ([f"Asignado más de una vez: {', '.join(dups)}."] if dups else [])
+        self.status.setText(" ".join(msg) or "Listo: todas las columnas obligatorias están asignadas.")
+        self.status.setStyleSheet(f"color: {theme.RED if msg else theme.ACCENT}")
+        self.next.setEnabled(not msg)
+
+    def mapping(self):
+        return {name: c.currentData() for name, c in zip(self.headers, self.combos)}
+
+
+class ValidationDialog(QtWidgets.QDialog):
+    """Tabla de problemas de la base de sondajes (Project.problems)."""
+
+    def __init__(self, problems, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Validación de sondajes")
+        self.resize(860, 480)
+        v = QtWidgets.QVBoxLayout(self)
+        v.addWidget(QtWidgets.QLabel(f"{len(problems)} problemas. Los sondajes fuera de collars y los intervalos con "
+                                     "hasta ≤ desde se omiten del modelo; el resto se usa tal cual."
+                                     if problems else "Sin problemas en collars, surveys, intervalos ni leyes.",
+                                     wordWrap=True))
+        t = QtWidgets.QTableWidget(len(problems), 4)
+        t.setHorizontalHeaderLabels(["Sondaje", "Tabla", "Fila", "Problema"])
+        t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        for i, row in enumerate(problems):
+            for j, val in enumerate(row):
+                t.setItem(i, j, QtWidgets.QTableWidgetItem(str(val)))
+        t.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+        t.horizontalHeader().setStretchLastSection(True)
+        v.addWidget(t, 1)
+        bb = QtWidgets.QDialogButtonBox()
+        bb.addButton("Cerrar", QtWidgets.QDialogButtonBox.RejectRole)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
 
 
 class ParametersDialog(QtWidgets.QDialog):

@@ -13,6 +13,7 @@ from .app import DATA_DIR, load_assays, load_project
 DEFAULTS = {
     "name": "Proyecto",
     "collars": "collars.csv", "surveys": "surveys.csv", "intervals": "intervals.csv",
+    "mappings": {},                # {tabla: {columna del CSV: campo o None}} del asistente; vacío = alias
     "assays": None, "topography": None, "satellite": None,
     "stratigraphy": None,          # techo -> base; None = orden por profundidad media
     "intrusions": [],
@@ -77,12 +78,20 @@ class Project:
 
     # -- pipeline -------------------------------------------------------------------
     def load(self):
+        mp, self.problems = self.cfg["mappings"], []  # problems: [(sondaje, tabla, fila, descripción)]
         self.collars, self.surveys, self.intervals, units = load_project(
-            self.file("collars"), self.file("surveys"), self.file("intervals"))
+            self.file("collars"), self.file("surveys"), self.file("intervals"), mp, self.problems)
         intr, veins = self.cfg["intrusions"], self.cfg["veins"]
         self.strat = [u for u in (self.cfg["stratigraphy"] or units) if u not in intr and u not in veins]
         self.units = self.strat + list(intr) + [v for v in veins if v in units]
-        self.assays = load_assays(self.file("assays"), self.cfg["element"]) if self.file("assays") else None
+        self.assays = load_assays(self.file("assays"), self.cfg["element"], mp.get("assays"), self.collars,
+                                  self.problems) if self.file("assays") else None
+        if self.problems:
+            self.log(f"Validación de sondajes: {len(self.problems)} problemas")
+            for h, t, line, msg in self.problems[:50]:
+                self.log(f"  {h} · {t} fila {line}: {msg}")
+            if len(self.problems) > 50:
+                self.log(f"  … y {len(self.problems) - 50} más (botón «Validación»)")
         self.dem = None
         if self.file("topography"):
             from .topography import load_dem
