@@ -128,6 +128,23 @@ Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cá
 ## Bitácora automática
 Cada push a `main` agrega aquí una línea (GitHub Action `.github/workflows/nota.yml`), lo haga quien lo haga. Los pendientes y la bitácora de arriba los actualiza a mano quien cambie el proyecto (ver `AGENTS.md`).
 <!-- commits -->
+- 2026-12-05 · clfranmunoz-bot · `18247ba` Merge pull request #4 from clfranmunoz-bot/craft/tanda-2
+- 2026-12-05 · clmun · `1001ab1` Documenta los parámetros de la tanda 2 y rotula el kriging simple en el informe
+- 2026-12-05 · clmun · `c27cce7` Une el informe técnico en PDF y HTML
+- 2026-12-05 · clmun · `0a3f79c` Informe técnico en PDF y HTML (report_doc) y menú Exportar
+- 2026-12-05 · clmun · `6335086` Une salto de falla y fallas por unidad (affects)
+- 2026-12-05 · clmun · `389fae5` Une secciones guardadas, en serie y lámina PDF
+- 2026-12-05 · clmun · `9c744da` Salto de falla estimado y fallas inactivas por unidad
+- 2026-12-05 · clmun · `34b5fa2` Secciones guardadas, en serie y lámina PDF
+- 2026-12-05 · clmun · `ba290b6` Une kriging simple y kriging de indicadores
+- 2026-12-05 · clmun · `09c8e74` Une la planificación de sondajes
+- 2026-12-05 · clmun · `f3d9a9f` Kriging simple y kriging de indicadores (probabilidad de superar una ley de corte)
+- 2026-12-05 · clmun · `7e6934b` Une la reasignación de tramos de sondaje
+- 2026-12-05 · clmun · `7be8bef` Planificación de sondajes: pronóstico de unidades y ley antes de perforar
+- 2026-12-05 · clmun · `a3a068c` Borde blando en la estimación (cfg soft_boundary)
+- 2026-12-05 · clmun · `a7188e4` Reasignación de tramos de sondaje sin modificar el CSV
+- 2026-12-05 · clmun · `abdc978` Grilla de coordenadas 3D con valores redondos y rótulos horizontales
+- 2026-12-05 · clmun · `51a5dd1` Nueva distribución de la ventana: árbol a toda altura, franja de escena, capas y propiedades abajo
 - 2026-12-05 · clfranmunoz-bot · `a7cefb3` Merge pull request #3 from clfranmunoz-bot/estilo/tema-claro
 - 2026-12-05 · clmun · `1bf11fe` Botones de vista solo con icono para que «Recalcular» quepa en la banda
 - 2026-12-05 · clmun · `1ad221a` Tema claro: paleta nueva, banda superior oscura y escena 3D clara
