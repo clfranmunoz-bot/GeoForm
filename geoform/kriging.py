@@ -74,6 +74,14 @@ def _cov_model(h, model_type, nugget, sill, range_):
     return c
 
 
+def _nested_cov(h, model_type, sill, structures):
+    """Covarianza anidada: suma de C_i de cada estructura (meseta parcial s_i, alcance r_i, mismo modelo y
+    anisotropía) sin pepita; C(0) = sill (pepita + Σ s_i). Misma suma que estimation.Variogram.cov."""
+    c = sum(_cov_model(h, model_type, 0.0, s, r) for s, r in structures)
+    c[np.asarray(h) == 0] = sill
+    return c
+
+
 def _weights(C, c, simple=False):
     """Pesos del kriging local: C covarianzas entre los m vecinos, c covarianzas vecino-target.
     Ordinario: pesos que suman 1 (multiplicador de Lagrange mu). Simple: C w = c sin restricción, mu = 0.
@@ -97,7 +105,8 @@ def _weights(C, c, simple=False):
 
 def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugget=None, sill=None, 
                         aniso=(1.0, 1.0, 1.0), model_type="spherical", 
-                        rotation_matrix=None, aniso_ratios=None, min_samples=1, search_radii=None, mean=None):
+                        rotation_matrix=None, aniso_ratios=None, min_samples=1, search_radii=None, mean=None,
+                        structures=None):
     """Kriging ordinario 3D local (vecindad móvil) con variograma configurable.
     
     Para cada target resuelve el sistema OK con sus k vecinos más cercanos.
@@ -109,7 +118,9 @@ def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugge
     aniso_ratios: (major, semi-major, minor) ratios de anisotropía
     search_radii: radios (mayor, semi-mayor, menor) del elipsoide de búsqueda, orientado con rotation_matrix
     (None = sin límite); con menos de min_samples muestras dentro, el target queda NaN.
-    mean: media conocida -> kriging simple (ver simple_kriging_3d); None = ordinario."""
+    mean: media conocida -> kriging simple (ver simple_kriging_3d); None = ordinario.
+    structures: variograma anidado [(meseta parcial, alcance), ...] (Variogram.kriging_kwargs con 2+ estructuras):
+    C = Σ estructuras + pepita en h = 0; range_ no se usa. None = una estructura (range_, nugget, sill)."""
     from scipy.spatial.distance import cdist
 
     # Transformar a espacio anisotrópico
@@ -132,7 +143,7 @@ def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugge
     nug = 0.05 * S if nugget is None else float(nugget)
 
     def cov(h):
-        return _cov_model(h, model_type, nug, S, r)
+        return _cov_model(h, model_type, nug, S, r) if structures is None else _nested_cov(h, model_type, S, structures)
 
     tree, ts, bound = _search(xyz, targets, raw_xyz, raw_t, rotation_matrix, search_radii)
     out = np.empty(len(targets))
@@ -157,13 +168,14 @@ def simple_kriging_3d(xyz, values, targets, mean=None, **kw):
 
 def ordinary_kriging_3d_variance(xyz, values, targets, range_=None, n_neighbors=16, nugget=None, sill=None, 
                                  aniso=(1.0, 1.0, 1.0), model_type="spherical",
-                                 rotation_matrix=None, aniso_ratios=None, min_samples=1, search_radii=None):
+                                 rotation_matrix=None, aniso_ratios=None, min_samples=1, search_radii=None,
+                                 structures=None):
     """Kriging ordinario 3D con varianza de estimación (varianza de kriging).
     
     Returns: (estimates, variances) - ambos arrays de forma (M,).
     La varianza de kriging = varianza del error de estimación = C(0) - w^T * C - lagrange.
     Para kriging ordinario: sigma2_K = S - w^T * c - mu, donde mu es el multiplicador de Lagrange.
-    Soporta anisotropía 3D completa y modelos de variograma configurables."""
+    Soporta anisotropía 3D completa, modelos de variograma configurables y anidados (structures)."""
     from scipy.spatial.distance import cdist
 
     # Transformar a espacio anisotrópico
@@ -185,7 +197,7 @@ def ordinary_kriging_3d_variance(xyz, values, targets, range_=None, n_neighbors=
     nug = 0.05 * S if nugget is None else float(nugget)
 
     def cov(h):
-        return _cov_model(h, model_type, nug, S, r)
+        return _cov_model(h, model_type, nug, S, r) if structures is None else _nested_cov(h, model_type, S, structures)
 
     tree, ts, bound = _search(xyz, targets, raw_xyz, raw_t, rotation_matrix, search_radii)
     out = np.empty(len(targets))
@@ -268,6 +280,37 @@ def demo():
     assert np.abs(sk - ok).max() < 0.03 * dv.std(), np.abs(sk - ok).max() / dv.std()  # 0,016 en este caso
     # exacto en los datos con nugget 0 (C(0) = meseta en la diagonal y en el vector del target)
     assert np.allclose(simple_kriging_3d(pts3, vals3, pts3[:5], n_neighbors=12, nugget=0.0), vals3[:5], atol=1e-6)
+
+    # variograma anidado: pepita 0,1 + esférico (0,5; 20 m) + esférico (1,0; 120 m), 5 datos en línea; solve a mano
+    nug, st = 0.1, [(0.5, 20.0), (1.0, 120.0)]
+    S = nug + 0.5 + 1.0
+    sph = lambda h, a: np.where(h < a, 1 - 1.5 * h / a + 0.5 * (h / a) ** 3, 0.0)  # noqa: E731
+    Cn = lambda h: np.where(h == 0, S, 0.5 * sph(h, 20.0) + 1.0 * sph(h, 120.0))  # noqa: E731
+    px = np.array([0.0, 15.0, 40.0, 90.0, 100.0])
+    p5, z5 = np.column_stack([px, np.zeros(5), np.zeros(5)]), np.array([1.0, 3.0, 2.0, 5.0, 4.0])
+    tx = np.array([[25.0, 0, 0], [60.0, 0, 0], [-30.0, 0, 0]])
+    K = np.ones((6, 6))
+    K[:5, :5], K[5, 5] = Cn(np.abs(px[:, None] - px[None])), 0.0
+    ref_e, ref_v, ref_s = [], [], []
+    for t in tx[:, 0]:
+        c = Cn(np.abs(px - t))
+        w = np.linalg.solve(K, np.append(c, 1.0))
+        ref_e.append(w[:5] @ z5)
+        ref_v.append(S - w[:5] @ c - w[5])
+        ws = np.linalg.solve(K[:5, :5], c)  # simple: sin restricción, media 2
+        ref_s.append(2.0 + ws @ (z5 - 2.0))
+    kw = dict(nugget=nug, sill=S, range_=20.0, structures=st)
+    ok_n = ordinary_kriging_3d(p5, z5, tx, **kw)
+    e_n, v_n = ordinary_kriging_3d_variance(p5, z5, tx, **kw)
+    assert np.allclose(ok_n, ref_e, atol=1e-12) and np.allclose(e_n, ref_e, atol=1e-12), (ok_n, ref_e)
+    assert np.allclose(v_n, ref_v, atol=1e-12), (v_n, ref_v)
+    assert np.allclose(simple_kriging_3d(p5, z5, tx, mean=2.0, **kw), ref_s, atol=1e-12)
+    # solo la 1.ª estructura (lo de antes: alcance 20 m con toda la meseta) da otro resultado
+    first = ordinary_kriging_3d(p5, z5, tx, nugget=nug, sill=S, range_=20.0)
+    assert np.abs(first - ok_n).max() > 0.1, (first, ok_n)
+    # una sola estructura en la lista = covarianza de una estructura (misma fórmula)
+    assert np.allclose(ordinary_kriging_3d(p5, z5, tx, nugget=nug, sill=S, range_=1.0, structures=[(S - nug, 120.0)]),
+                       ordinary_kriging_3d(p5, z5, tx, nugget=nug, sill=S, range_=120.0), atol=1e-12)
 
     print("kriging: OK (IDW constante + lineal + kriging ordinario 3D local + covarianzas + kriging simple)")
 

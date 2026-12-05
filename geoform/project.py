@@ -196,8 +196,12 @@ class Project:
             self.blocks = domain_block_model(self.model, dom, ex, ev, eh, tuple(self.cfg["block"]), self.vario,
                                              self.cfg["method"], self.cfg["search"])
             # validación cruzada solo con compósitos del dominio: valida el variograma, que se ajusta con ellos
-            self.xval = cross_validate(xyz, vals, self.vario)
+            # misma búsqueda y método que los bloques; kriging simple con la media de los bloques (la de ev)
+            self.xval = cross_validate(xyz, vals, self.vario, search=self.cfg["search"], method=self.cfg["method"],
+                                       mean=float(np.mean(ev)))
             self.log("Validación cruzada: " + ", ".join(f"{k} {v:.3f}" for k, v in self.xval[2].items()))
+            if len(self.xval[0]) == 0:  # la búsqueda no estimó ningún compósito: sin gráfico de validación
+                self.xval = None
             self.indicators()
             if self.cfg["simulations"]:
                 self.simulate()
@@ -552,6 +556,25 @@ def demo():
         assert Project.open(fh.name).cfg["fault_filter"] == 3.0
     rep = p.report()
     assert "FALLAS" in rep and "Techo Sedimentario" in rep, rep
+    # validación cruzada y clasificación con cfg["search"] y cfg["method"]: por defecto, los números de antes
+    # (2026-12-05: sesgo, R, RMSE; Medido / Indicado / Inferido en t)
+    from .estimation import classify, cross_validate
+    assert list(p.xval[2]) == ["sesgo", "R", "RMSE"] and np.allclose(
+        list(p.xval[2].values()), [0.006802932010766408, 0.7167581128682813, 0.2676751704918641], rtol=1e-9), p.xval[2]
+    assert [t for _c, t, _g, _m in p.classification()] == [4260600.0, 34981200.0, 1606500.0], p.classification()
+    # búsqueda cambiada + kriging simple: la xval y la clase de los bloques usan esa búsqueda y ese método
+    sr = {"min": 4, "max": 20, "radii": [150.0, 90.0, 45.0]}
+    p.cfg["search"], p.cfg["method"], p.cfg["simulations"] = sr, "simple_kriging", 0
+    p.estimate()
+    xs = cross_validate(*p.comp, p.vario, search=sr, method="simple_kriging", mean=float(np.mean(p.comp[1])))
+    assert p.xval[2] == xs[2] and p.xval[2]["RMSE"] != 0.2676751704918641, p.xval[2]
+    b = p.blocks
+    m = (b.cell_data["domain"] == 1) & np.isfinite(b.cell_data["grade"])
+    cs = classify(*p.comp, hids, np.asarray(b.cell_centers().points), m, p.vario, n=3, n_holes=5, k=3, search=sr)
+    assert np.array_equal(b.cell_data["class"], cs), (np.bincount(b.cell_data["class"]), np.bincount(cs))
+    p.cfg["search"] = {"min": 24, "max": 24, "radii": [1.0, 1.0, 1.0]}  # nada estimable: xval None, sin error
+    p.estimate()
+    assert p.xval is None and "FALLAS" in p.report()
     print(f"project: OK  borde blando {nb} 30 m: ley media de bloques {np.nanmean(g):.3f} -> {soft_mean:.3f}\n"
           + rep)
 
