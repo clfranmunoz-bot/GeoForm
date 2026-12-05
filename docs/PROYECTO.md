@@ -105,5 +105,14 @@ Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cá
 ## Bitácora automática
 Cada push a `main` agrega aquí una línea (GitHub Action `.github/workflows/nota.yml`), lo haga quien lo haga. Los pendientes y la bitácora de arriba los actualiza a mano quien cambie el proyecto (ver `AGENTS.md`).
 <!-- commits -->
+- 2026-12-05 · clfranmunoz-bot · `90ba638` Merge pull request #2 from clfranmunoz-bot/craft/flujo-leapfrog
+- 2026-12-05 · clmun · `25224e5` Fallas curvas definidas por puntos
+- 2026-12-05 · clmun · `e787f1b` Análisis de contacto: ley contra distancia al contacto entre dos unidades
+- 2026-12-05 · clmun · `167876c` Tipo de contacto por superficie y agrupación de litologías
+- 2026-12-05 · clmun · `6642ecc` Variograma editable con anisotropía y elipsoide de búsqueda
+- 2026-12-05 · clmun · `a618384` Importador CSV tolerante con asistente de mapeo y validación de sondajes
+- 2026-12-04 · clmun · `9d07d7c` Merge branch 'fix/errores-calculo' into craft/flujo-leapfrog
+- 2026-12-04 · clmun · `14e54d8` Secciones en cualquier dirección en el Perfil 2D y el corte 3D
+- 2026-12-04 · clmun · `dde1f6a` Corrige errores de cálculo en kriging, clasificación y metal
 - 2026-12-04 · Claudio Francisco Muñoz Rubilar · `fdb5577` Plan de mejoras para el instalable Windows
 - 2026-10-26 · Claudio Francisco Muñoz Rubilar · `58a7a89` Nota del proyecto en docs/PROYECTO.md con bitácora automática por GitHub Action
