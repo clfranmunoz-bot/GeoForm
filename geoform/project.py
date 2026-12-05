@@ -56,6 +56,7 @@ DEFAULTS = {
     "sections": [],                # [{name, x, y, azimuth, width}] secciones guardadas del Perfil 2D (la activa es "section")
     "fault_filter": 3.0,           # m: descarta contactos de sondaje a menos de esto de una falla que los desplaza (0 = no)
     "interpolant": "thin_plate", "interpolant_range": 0.0,  # RBF del modelo geológico: thin_plate | spheroidal (alcance m, 0 = auto)
+    "grade_shells": [],            # envolventes de ley por RBF de indicador: cortes de ley (vacío = no calcula)
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -70,6 +71,7 @@ class Project:
         self.model = self.blocks = self.vario = None
         self.pit = self.xval = self.sims = None
         self.comp = self.all_comp = None
+        self.grade_shells = {}  # {corte: (campo por bloque, volumen m³, malla)} envolventes de indicador
         self.log = print
 
     # -- E/S ------------------------------------------------------------------------
@@ -161,6 +163,7 @@ class Project:
                               fault_filter=self.cfg["fault_filter"],
                               interpolant=self.cfg["interpolant"], interpolant_range=self.cfg["interpolant_range"]).build()
         self.blocks = self.vario = self.comp = self.all_comp = self.pit = self.xval = self.sims = None
+        self.grade_shells = {}
         if estimate and self.assays:
             self.estimate()
         return self
@@ -209,6 +212,7 @@ class Project:
             self.xval = cross_validate(xyz, vals, self.vario)
             self.log("Validación cruzada: " + ", ".join(f"{k} {v:.3f}" for k, v in self.xval[2].items()))
             self.indicators()
+            self.envelopes()
             if self.cfg["simulations"]:
                 self.simulate()
             self.pit = optimize(self, self.cfg["pit"])
@@ -258,6 +262,21 @@ class Project:
             p = fixed[:, j].copy()  # columna contigua para VTK
             b.cell_data[f"prob_{c:g}"] = p
             self.log(f"Kriging de indicadores {self.cfg['element']} ≥ {c:g}: probabilidad media {np.nanmean(p):.2f}")
+
+    def envelopes(self):
+        """Envolventes de ley por RBF de indicador (grade_shell.indicator_shell), una por corte de cfg["grade_shells"]
+        (vacío = nada). Compósitos de TODO el modelo sin top-cut (self.all_comp, como las envolventes numéricas): los
+        del dominio son casi todos ≥ corte en el demo y no cerrarían la envolvente. Anisotropía de los RBF geológicos.
+        Grilla de bloques del proyecto; el volumen cuenta solo los bloques bajo la topografía."""
+        from .grade_shell import indicator_shell
+
+        c = np.asarray(self.blocks.cell_centers().points)
+        under = self.model.topo(c) >= 0
+        self.grade_shells = {}
+        for k in self.cfg["grade_shells"]:
+            self.grade_shells[k] = indicator_shell(*self.all_comp, k, self.blocks, under, A=self.model.A)
+            self.log(f"Envolvente de ley {self.cfg['element']} ≥ {k:g} (RBF de indicador): "
+                     f"{self.grade_shells[k][1]:,.0f} m³")
 
     def indicator_probs(self):
         """[(corte, P(ley ≥ corte) por bloque)] de los cortes de indicador ya estimados en el modelo de bloques."""
@@ -360,6 +379,10 @@ class Project:
             lines += ["", "KRIGING DE INDICADORES  P(ley ≥ corte) por bloque",
                       f"{'Corte ' + el + un:>12}{'P media':>10}{'t con P ≥ 0,5':>18}"]
             lines += [f"{c:>12.2f}{np.nanmean(p):>10.2f}{(p >= 0.5).sum() * bt:>18,.0f}" for c, p in ind]
+        if self.grade_shells:
+            lines += ["", "ENVOLVENTES DE LEY  RBF de indicador, isosuperficie 0,5 (compósitos de todo el modelo)",
+                      f"{'Corte ' + el + un:>12}{'Volumen (m3)':>16}"]
+            lines += [f"{c:>12.2f}{v:>16,.0f}" for c, (_f, v, _m) in self.grade_shells.items()]
         if self.pit is not None:
             s = self.pit[1]
             lines += ["", "PIT ÓPTIMO (clausura máxima / Lerchs-Grossmann)",
@@ -623,6 +646,26 @@ def demo():
             v = np.array([float(r[rows[0].index(col)]) for r in rows[1:]])
             assert len(v) == keep.sum() and np.allclose(v, p.blocks.cell_data[col][keep], atol=5e-5), col
         p.cfg["indicator_cutoffs"] = []
+    # envolventes de ley por RBF de indicador: por defecto nada (sin capas ni sección); con 0,5 y 1 la de mayor corte
+    # cabe en la de menor (volumen menor o igual), ambas cerradas, y las leyes de bloques no cambian
+    assert DEFAULTS["grade_shells"] == [] and p.grade_shells == {} and "ENVOLVENTES DE LEY" not in rep
+    keys0 = [k for k, *_ in scene.layers(p)]
+    assert not any(k.startswith("gshell:") for k in keys0), keys0
+    g1 = p.blocks.cell_data["grade"].copy()
+    p.cfg["grade_shells"] = [0.5, 1.0]
+    p.envelopes()
+    (f05, v05, m05), (f1, v1, m1) = p.grade_shells[0.5], p.grade_shells[1.0]
+    box = p.blocks.n_cells * float(np.prod(p.cfg["block"]))
+    assert 0 < v1 <= v05 < box and m05.n_open_edges == 0 == m1.n_open_edges, (v05, v1, box)
+    assert np.array_equal(p.blocks.cell_data["grade"], g1, equal_nan=True) and "ENVOLVENTES DE LEY" in p.report()
+    assert [k for k, *_ in scene.layers(p)] == keys0 + ["gshell:0.5", "gshell:1"], [k for k, *_ in scene.layers(p)]
+    with tempfile.TemporaryDirectory() as tmp:  # guardar y abrir conserva los cortes; sin la clave = []
+        q = Project.open(p.save(os.path.join(tmp, "envolventes.geoform")))
+        assert q.cfg["grade_shells"] == [0.5, 1.0], q.cfg["grade_shells"]
+        with open(os.path.join(tmp, "sin_envolventes.geoform"), "w", encoding="utf-8") as fh:
+            json.dump({k: v for k, v in q.cfg.items() if k != "grade_shells"}, fh)
+        assert Project.open(fh.name).cfg["grade_shells"] == []
+    print(f"envolventes de ley: ≥ 0,5 {v05:,.0f} m³ · ≥ 1 {v1:,.0f} m³")
     print(f"project: OK  borde blando {nb} 30 m: ley media de bloques {np.nanmean(g):.3f} -> {soft_mean:.3f}\n"
           + rep)
 

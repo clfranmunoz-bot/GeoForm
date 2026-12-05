@@ -1493,6 +1493,10 @@ class ParametersDialog(QtWidgets.QDialog):
                                     "espacio también separa («0.5, 1»). Una capa «Probabilidad ≥ corte» y una fila en "
                                     "el reporte por corte. Vacío = no calcular")
         f.addRow("Cortes de indicador", self.ind_cutoffs)
+        self.shell_cutoffs = QtWidgets.QLineEdit("; ".join(f"{x:g}" for x in project.cfg["grade_shells"]))
+        self.shell_cutoffs.setToolTip("Leyes de corte de las envolventes (RBF del indicador ley ≥ corte, isosuperficie "
+                                      "0,5), separadas por «;» o espacios: «0,5; 1». Vacío = no calcular")
+        f.addRow("Envolventes de ley (cortes)", self.shell_cutoffs)
         self.sims = QtWidgets.QSpinBox(minimum=0, maximum=200, value=project.cfg["simulations"])
         self.sims.setToolTip("Realizaciones de simulación gaussiana secuencial (0 = no simular); "
                              "da P(ley ≥ primera envolvente) por bloque y P10/P50/P90 del tonelaje")
@@ -1607,6 +1611,11 @@ class ParametersDialog(QtWidgets.QDialog):
         except ValueError:  # texto que no es una lista de números: se conservan los cortes anteriores
             QtWidgets.QMessageBox.warning(self, "GeoForm", f"Cortes de indicador no válidos: «{t}». "
                                                            "Escribe p. ej. «0.5; 1» o «0,5; 1».")
+        try:
+            c["grade_shells"] = parse_cutoffs(self.shell_cutoffs.text())
+        except ValueError:  # se conservan los cortes anteriores
+            QtWidgets.QMessageBox.warning(self, "GeoForm", f"Envolventes de ley no válidas: «{self.shell_cutoffs.text()}». "
+                                                           "Escribe p. ej. «0,5; 1».")
         c["drift"] = self.drift.currentText()
         c["interpolant"], c["interpolant_range"] = self.interp.currentData(), self.interp_range.value()
         r = [float(x) for x in self.ratios.text().replace(";", ",").split(",") if x.strip()]
