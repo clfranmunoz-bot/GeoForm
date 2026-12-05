@@ -53,6 +53,13 @@ Convenciones: coordenadas del motor con **z = profundidad = −elevación**; en 
 - `contacts` y `lith_groups` (diálogo Parámetros, tablas «Cronología» y «Agrupar litologías»): `contacts` = `{unidad: "deposit" | "erosion"}`, tipo de la BASE de cada unidad de la estratigrafía (falta = depósito). `lith_groups` = `{código del CSV: grupo}`; se aplica al cargar (el CSV no cambia), funde intervalos contiguos de la misma unidad y la estratigrafía, intrusiones, vetas, dominio y contactos pasan a nombrar los grupos. Ambos vacíos por defecto = resultado anterior.
 - `faults[i]["points"]` (opcional, botón «Puntos…» de la tabla de fallas): `[[x, y, elev], ...]`; con 3 o más puntos la falla es una superficie curva por ellos (`geomodel.fault_field`: plano de mejor ajuste orientado como el dip_direction/dip de la fila + desvío TPS de `fit_field` en las coordenadas del plano). Sin la clave = el plano de siempre.
 - `soft_boundary` (pestaña Estadística, fila del análisis de contacto): `{unidad vecina: m}`; los compósitos de esa vecina a no más de esa distancia del contacto con el dominio (a lo largo del sondaje, sin cruzar otra unidad) se suman a los datos que estiman los bloques del dominio. Vacío por defecto = borde duro = resultado anterior.
+- `interval_edits` (pestaña Correlación, «Reasignar tramo…»): `[{hole, from, to, lithology}]`; tramos de sondaje que toman otra litología al cargar (el CSV no cambia), en orden y antes de `lith_groups`. Una litología nueva entra a la estratigrafía. Vacía por defecto.
+- `sections` (pestaña Perfil 2D, fila «Secciones»): `[{name, x, y, azimuth, width}]` secciones guardadas; `section` sigue siendo la activa. «Serie…» agrega paralelas y «Lámina PDF…» las exporta (`section_sheet.export_sections_pdf`). Vacía por defecto.
+- `planned_holes` (botón «Planificar»): `[{name, x, y, elev, azimuth, dip, length}]` sondajes propuestos (`elev` None = terreno); `planning.prognosis` da unidades y ley pronosticadas. No cambia ningún cálculo. Vacía por defecto.
+- `method`: además de `kriging`, `idw` y `nearest`, acepta `simple_kriging` (media conocida = media de los datos de estimación).
+- `indicator_cutoffs` (diálogo Parámetros, «Cortes de indicador»): lista de leyes de corte; por cada una, kriging de indicadores → `prob_<corte>` en los bloques, una capa y una fila en el reporte. Vacía por defecto = no calcula.
+- `faults[i]["affects"]` (columna «Afecta a» de la tabla de fallas): unidades que la falla desplaza; falta o vacía = todas. Un contacto solo se desplaza si las dos unidades que separa están listadas.
+- `fault_filter` (sin GUI): metros; descarta los contactos de sondaje a menos de esa distancia de una falla que los desplaza (el cambio de unidad al cruzar la falla no es un contacto). 0 por defecto = resultado anterior; con 3 m el salto del demo pasa de 42,6 / 25,5 m a 49,8 / 52,9 m (real 50), pero cambia los volúmenes.
 - `section` (pestaña Perfil 2D, no en el diálogo): `{x, y, azimuth, width}`; punto por donde pasa el perfil (`None` = centro del modelo), rumbo de la línea en grados (90 = E-O mirando al norte, 180 = N-S mirando al este) y ancho de proyección de sondajes en m. Por defecto `{None, None, 90, 25}` = el perfil E-O central de siempre. El slicer 3D lo usa con «Sección del Perfil 2D».
 
 ## Bitácora
@@ -84,7 +91,7 @@ Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cá
 
 **Ya cubierto:** flujo completo sondajes → compósitos/top-cut → modelo implícito → isosuperficies → bloques → salidas; fallas integradas (solo planas); envolventes de ley (RBF lineal); anisotropía en variograma, kriging y RBF geológicos; drift lineal y cuadrático; kriging, IDW y vecino más cercano; SGS; pit óptimo (Leapfrog no lo trae); mallas DXF/OBJ/STL/PLY/TSurf/VTK; bloques CSV/Parquet/VTK; swath, ley-tonelaje, reporte TXT.
 
-**Ojo:** `COMPARATIVE_REPORT.md` (en el repo) exagera el avance: da por hechos FastRBF y kriging simple/universal, que **no existen**. Hay que corregirlo.
+**Ojo:** `COMPARATIVE_REPORT.md` (en el repo) exagera el avance: da por hechos FastRBF y kriging universal, que **no existen** (el kriging simple existe desde 2026-12-05). Hay que corregirlo.
 
 ## Pendientes
 ### Esfuerzo bajo (siguiente sesión)
