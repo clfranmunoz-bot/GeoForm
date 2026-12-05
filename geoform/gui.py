@@ -280,6 +280,7 @@ class MainWindow(QtWidgets.QMainWindow):
         btn("Parámetros", "params", self.edit_parameters, "Estratigrafía, fallas, dominio y grillas")
         btn("Validación", "drill", self.show_validation, "Validación de sondajes: solapes, huecos, sondajes sin "
             "collar o sin survey, collars duplicados, profundidades > max_depth")
+        btn("Planificar", "target", self.plan_holes, "Sondajes planificados: unidades y ley pronosticadas antes de perforar")
         btn("Exportar", "export", self.export, "DXF / OBJ / block model CSV / reporte")
         QtGui.QShortcut(QtGui.QKeySequence.Open, self, self.open_project)
         QtGui.QShortcut(QtGui.QKeySequence.Save, self, self.save_project)
@@ -1024,6 +1025,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def show_validation(self):
         if self.project is not None and hasattr(self.project, "problems"):
             ValidationDialog(self.project.problems, self).exec()
+
+    def plan_holes(self):
+        from .planning_view import open_planning
+
+        open_planning(self)
 
     def export(self):
         if self.project is None or self.project.model is None:

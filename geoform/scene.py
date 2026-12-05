@@ -10,7 +10,7 @@ from . import theme
 
 PALETTE = ["#d9b25f", "#8a63c9", "#3f8fc9", "#cf6b3a", "#d64545", "#3fa66a", "#1f9e94", "#d65a9a"]
 GRADE_CMAP = "turbo"
-DEFAULT_ON = ("solid:", "fault:", "holes:grade")  # capas visibles al abrir / render por defecto
+DEFAULT_ON = ("solid:", "fault:", "holes:grade", "plan:")  # capas visibles al abrir / render por defecto
 SOLID = dict(smooth_shading=True, split_sharp_edges=True, feature_angle=35, ambient=0.16, diffuse=0.88, specular=0.35, specular_power=28)
 _ZFLIP = np.diag([1.0, 1.0, -1.0, 1.0])
 LIGHT = True  # por defecto casi blanca; "Fondo" alterna al azul noche
@@ -82,6 +82,33 @@ def holes_mesh(project, mode="lith", radius=2.5):
     poly = pv.PolyData(np.asarray(pts, float), lines=np.asarray(lines))
     poly.cell_data["value"] = np.asarray(vals, float)
     return flip(poly).tube(radius=radius, n_sides=10, capping=False)
+
+
+def planned_mesh(project, hole, radius=2.5, dash=6.0, gap=3.0):
+    """Sondaje planificado en elevación: tubo en trazos de `dash` m coloreado por la unidad pronosticada
+    (índice en 'value'; aire y fuera del modelo NaN) y una esfera en el collar, para no confundirlo con los reales."""
+    import pyvista as pv
+
+    from .model import _point_at_depth
+    from .planning import prognosis
+
+    r = prognosis(project, hole)
+    mds, path = r["traza"]
+    pts, lines, vals = [], [], []
+    for f, t, u, _g in r["tramos"]:
+        s = f - f % (dash + gap)  # trazos fijos a lo largo del sondaje, cortados en los contactos
+        while s < t:
+            a, b = max(s, f), min(s + dash, t)
+            if b > a:
+                pts += [_point_at_depth(mds, path, a), _point_at_depth(mds, path, b)]
+                lines += [2, len(pts) - 2, len(pts) - 1]
+                vals.append(project.units.index(u) if u in project.units else np.nan)
+            s += dash + gap
+    poly = pv.PolyData(np.asarray(pts, float), lines=np.asarray(lines))
+    poly.cell_data["value"] = np.asarray(vals, float)
+    ball = pv.Sphere(radius=2.4 * radius, center=path[0] * [1, 1, -1])
+    ball.cell_data["value"] = np.full(ball.n_cells, np.nan)
+    return flip(poly).tube(radius=radius, n_sides=10, capping=False).merge(ball)
 
 
 def contact_points(project, unit):
@@ -158,6 +185,10 @@ def layers(project):
         for i, f in enumerate(project.cfg["faults"]):
             out.append((f"fault:{i}", "Sistema de fallas", f["name"], lambda i=i: dict(
                 mesh=flip(m.fault_mesh(i)), color="#f43f5e", opacity=0.55, smooth_shading=True)))
+        for i, h in enumerate(project.cfg["planned_holes"]):  # por índice: los nombres pueden repetirse
+            out.append((f"plan:{i}", "Sondajes planificados", h["name"], lambda h=h: dict(
+                mesh=planned_mesh(project, h), scalars="value", cmap=cmap_lith, clim=(-0.5, len(project.units) - 0.5),
+                nan_color=theme.SCENE_EDGE, show_scalar_bar=False)))
 
     if project.comp is not None:
         def comps():

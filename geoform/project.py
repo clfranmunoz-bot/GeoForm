@@ -51,6 +51,7 @@ DEFAULTS = {
     # elipsoide, orientado como el variograma; radii None = sin límite
     "search": {"min": 1, "max": 24, "radii": None},
     "interval_edits": [],          # [{hole, from, to, lithology}] tramos reasignados al cargar (el CSV no cambia)
+    "planned_holes": [],           # [{name, x, y, elev (None = terreno), azimuth, dip, length}] sondajes propuestos
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
