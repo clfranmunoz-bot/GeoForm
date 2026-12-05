@@ -137,6 +137,19 @@ Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cá
 ## Bitácora automática
 Cada push a `main` agrega aquí una línea (GitHub Action `.github/workflows/nota.yml`), lo haga quien lo haga. Los pendientes y la bitácora de arriba los actualiza a mano quien cambie el proyecto (ver `AGENTS.md`).
 <!-- commits -->
+- 2026-12-05 · clfranmunoz-bot · `082a654` Merge pull request #6 from clfranmunoz-bot/tanda3/revision
+- 2026-12-05 · clmun · `a50d34a` Docs: la búsqueda también rige la validación cruzada
+- 2026-12-05 · clmun · `f648a68` Merge branch 'tanda3/kriging-anidado' into tanda3/revision; Pendientes y Bitácora de la tanda 3
+- 2026-12-05 · clmun · `2f1eb78` Kriging con variograma anidado; validación cruzada y clasificación con la búsqueda y el método
+- 2026-12-05 · clmun · `ee4cd2f` Merge branch 'tanda3/envolventes' into tanda3/revision (un solo lector de cortes: estimation.parse_cutoffs)
+- 2026-12-05 · clmun · `e6d463e` Merge branch 'tanda3/esferoidal' into tanda3/revision
+- 2026-12-05 · clmun · `613e13b` Envolventes de ley por RBF de indicador (cfg grade_shells)
+- 2026-12-05 · clmun · `0975dec` Merge branch 'tanda3/lamina-ubicacion' into tanda3/revision
+- 2026-12-05 · clmun · `80c6539` Interpolante esferoidal (kriging dual con covarianza esférica, alcance finito) opcional en el modelo geológico
+- 2026-12-05 · clmun · `7582050` Lámina de sección con plano de ubicación en planta; el Perfil 2D conserva el punto exacto de una sección guardada
+- 2026-12-05 · clmun · `cbfec5b` Merge branch 'tanda3/indicadores' into tanda3/revision
+- 2026-12-05 · clmun · `d8f9f80` Kriging de indicadores: corrección de orden entre cortes, prob_<corte> en la exportación y campo de cortes con coma decimal
+- 2026-12-05 · clmun · `0a1ba61` Avisa cuando «Afecta a» de una falla nombra unidades inexistentes o no desplaza nada
 - 2026-12-05 · clfranmunoz-bot · `5933706` Merge pull request #5 from clfranmunoz-bot/ajuste/filtro-falla
 - 2026-12-05 · clmun · `034b498` Activa el filtro de contactos junto a fallas (fault_filter 3 m por defecto)
 - 2026-12-05 · clfranmunoz-bot · `18247ba` Merge pull request #4 from clfranmunoz-bot/craft/tanda-2
