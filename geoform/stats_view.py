@@ -14,7 +14,7 @@ def stereonet(ax, faults):
     ax.set_rlim(0, 1)
     ax.set_yticklabels([])
     ax.set_xticks(np.radians(np.arange(0, 360, 30)))
-    ax.grid(alpha=0.25)
+    ax.grid(True)
     for i, f in enumerate(faults):
         dd, dip = np.radians(f["dip_direction"]), np.radians(f["dip"])
         # círculo mayor: direcciones dentro del plano, de rumbo a rumbo pasando por el manteo
@@ -29,7 +29,7 @@ def stereonet(ax, faults):
         ax.plot([dd + np.pi], [np.sqrt(2) * np.sin(dip / 2)], "o", color=c, ms=6)  # polo: trend dd+180, plunge 90-dip
     ax.set_title("Estereograma de fallas", loc="left", pad=14)
     if faults:
-        ax.legend(loc="lower left", bbox_to_anchor=(-0.25, -0.15), fontsize=7)
+        ax.legend(loc="upper left", bbox_to_anchor=(1.05, 1.0), fontsize=7)
 
 
 class StatsView(QtWidgets.QWidget):
@@ -84,7 +84,7 @@ class StatsView(QtWidgets.QWidget):
             a.scatter(real, est, s=8, color=theme.SERIES[1], alpha=0.6)
             lim = [0, max(real.max(), est.max())]
             a.plot(lim, lim, color=theme.TEXT2, lw=1, ls="--")
-            a.set_title(f"Validación cruzada · R {m['R']:.2f} · sesgo {m['sesgo']:+.3f}", loc="left")
+            a.set_title(f"Validación cruzada\nR {m['R']:.2f} · sesgo {m['sesgo']:+.3f}", loc="left")
             a.set_xlabel(f"Real {el}")
             a.set_ylabel("Estimado (kriging)")
         stereonet(self.fig.add_subplot(gs[0, 2], projection="polar"), p.cfg["faults"])
@@ -93,10 +93,10 @@ class StatsView(QtWidgets.QWidget):
             ax.axvline(s[k], color=c, ls="--", lw=1.2, label=f"{k} = {s[k]:.3f}")
         if p.cfg["topcut"]:
             ax.axvline(p.cfg["topcut"], color=theme.RED, lw=2, label=f"Top-cut = {p.cfg['topcut']:g}")
-        ax.set_title(f"Histograma de compósitos {p.cfg['composite']:g} m · dominio {p.cfg['domain']}", loc="left")
+        ax.set_title(f"Histograma de compósitos {p.cfg['composite']:g} m\ndominio {p.cfg['domain']}", loc="left")
         ax.set_xlabel(el)
         ax.set_ylabel("Frecuencia")
-        ax.legend(loc="upper right")
+        ax.legend(loc="upper right", frameon=True, facecolor=theme.BG1, edgecolor=theme.BORDER, framealpha=0.9)
         if p.blocks is not None:
             for i, (name, w) in enumerate((("Este X", 25), ("Norte Y", 25), ("Elevación Z", 20))):
                 a = self.fig.add_subplot(gs[1, i])

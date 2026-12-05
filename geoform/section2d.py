@@ -229,13 +229,14 @@ class SectionView(QtWidgets.QWidget):
         cam = self.view.camera_position if keep_camera and self.view.renderer.actors else None
         pl = self.view
         pl.clear()
-        pl.set_background("#0b1636", top="#1d2c4f")
+        sc = scene.colors()  # mismos fondo y texto que la escena 3D ("Fondo" alterna)
+        pl.set_background(sc["bg"][0], top=sc["bg"][1])
         g = scene.flip(m.grid)
         for u, face in scene.section_faces(p, normal, origin):
             pl.add_mesh(face, color=scene.unit_color(p, u), lighting=False, name=f"f:{u}")
             edge = face.extract_feature_edges(boundary_edges=True, feature_edges=False, manifold_edges=False)
             if edge.n_points:
-                pl.add_mesh(edge.translate(off * 0.5, inplace=False), color="#0b1636", line_width=1.0, opacity=0.45)
+                pl.add_mesh(edge.translate(off * 0.5, inplace=False), color=theme.SCENE_EDGE, line_width=1.0, opacity=0.6)
         for i, fv in enumerate(m.fault_values):  # campos en la grilla antes de cortar
             g.point_data[f"f{i}"] = fv
         for k, (name, field) in enumerate(m.custom.items()):
@@ -243,22 +244,22 @@ class SectionView(QtWidgets.QWidget):
         sl = g.slice(normal=normal, origin=origin)
         topo = sl.contour([0.0], scalars="topo")
         if topo.n_points:
-            pl.add_mesh(topo.translate(off, inplace=False), color="#f1f5f9", line_width=2.2)
+            pl.add_mesh(topo.translate(off, inplace=False), color=sc["text"], line_width=2.2)
         for i in range(len(m.fault_values)):
             tr = sl.contour([0.0], scalars=f"f{i}")
             if tr.n_points:
-                pl.add_mesh(tr.translate(off, inplace=False), color="#ff5c8a", line_width=2.6)
+                pl.add_mesh(tr.translate(off, inplace=False), color="#e11d48", line_width=2.6)
         for k in range(len(m.custom)):
             tr = sl.contour([0.0], scalars=f"c{k}")
             if tr.n_points:
-                pl.add_mesh(tr.translate(off, inplace=False), color="#fbbf24", line_width=2.0)
+                pl.add_mesh(tr.translate(off, inplace=False), color=theme.AMBER, line_width=2.0)
         # sondajes a menos de `ancho` del plano, proyectados sobre él
         pts, cols = [], []
         for P3, lith in hole_traces(p, origin, normal, self.tol.value()):
             P3 = P3 + off * 2
-            pl.add_mesh(pv.lines_from_points(P3), color="#e2e8f0", line_width=1.6, opacity=0.9)
+            pl.add_mesh(pv.lines_from_points(P3), color=sc["text"], line_width=1.6, opacity=0.9)
             pts += [P3[0], P3[-1]]
-            cols += [scene.unit_color(p, lith) if lith in p.units else "#8b98a8"] * 2
+            cols += [scene.unit_color(p, lith) if lith in p.units else theme.TEXT3] * 2
         if pts:
             cp = pv.PolyData(np.array(pts))
             cp["rgb"] = np.array([[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in cols], np.uint8)
@@ -286,13 +287,13 @@ class SectionView(QtWidgets.QWidget):
         ends = P[[0, H.shape[1] - 1]] * [1, 1, 0]  # extremos de la línea en planta
         frame = ends[[0, 1, 1, 0, 0]]
         frame[:, 2] = [E.min(), E.min(), top, top, E.min()]
-        pl.add_mesh(pv.lines_from_points(frame + off * 2), color="#d946ef", line_width=1.6)
+        pl.add_mesh(pv.lines_from_points(frame + off * 2), color="#a21caf", line_width=1.6)
         pl.set_scale(zscale=self.ve.value())
         pl.enable_parallel_projection()
         pl.enable_anti_aliasing("fxaa")
         pl.add_text(f"{self.axis.currentText().split(' (')[0]}  ·  X {self.x.value():,.0f}  Y {self.y.value():,.0f}  ·  "
                     f"azimut {self.az.value():.0f}°  ·  ancho {self.tol.value():.0f} m  ·  V ×{self.ve.value():g}",
-                    position="upper_left", font_size=8, color="#e2e8f0", font="arial")
+                    position="upper_left", font_size=8, color=sc["text"], font="arial")
         if cam:
             pl.camera_position = cam
         else:
@@ -308,7 +309,7 @@ class SectionView(QtWidgets.QWidget):
             pl.camera.parallel_scale = 1.15 * max(half_h, half_w * hpx / wpx)  # la sección llena la vista
         pl.render()
         n = sum(len(v) for v in p.cfg["picks"].values())
-        self.hint.setText(f"Rueda = zoom · clic derecho/medio = desplazar · blanco = topografía · rosa = falla · "
+        self.hint.setText(f"Rueda = zoom · clic derecho/medio = desplazar · línea superior = topografía · rosa = falla · "
                           f"ámbar = volúmenes · magenta = límite del modelo · {n} puntos trazados. "
                           f"«Trazar contacto» + clic; F5 recalcula.")
         w = self.win
