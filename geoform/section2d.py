@@ -8,20 +8,47 @@ from PySide6 import QtCore, QtWidgets
 from . import scene, theme
 
 
+def _chord(origin, along, lo, hi):
+    """(t0, t1): tramo de la línea origin + t·along dentro de la planta [lo, hi] (t0 > t1 = no la corta)."""
+    with np.errstate(divide="ignore", invalid="ignore"):  # componente 0 -> ±inf: ese eje no limita
+        t = np.sort([(lo[:2] - origin[:2]) / along[:2], (hi[:2] - origin[:2]) / along[:2]], axis=0)
+    return np.nanmax(t[0]), np.nanmin(t[1])
+
+
 def section_grid(model, origin, along, n=260):
     """Malla (h, elev) del perfil y puntos 3D en coordenadas del motor (z = -elev). La línea pasa por
     `origin` (x, y) con dirección horizontal `along` (scene.section_plane); h = distancia sobre la línea
     desde `origin`, recortada a la planta del modelo (origin debe caer dentro)."""
     lo, hi = np.array(model.grid.bounds).reshape(3, 2).T
     origin = np.array([*np.clip(origin[:2], lo[:2], hi[:2]), 0.0])  # redondeos de la GUI en el borde
-    with np.errstate(divide="ignore", invalid="ignore"):  # componente 0 -> ±inf: ese eje no limita
-        t = np.sort([(lo[:2] - origin[:2]) / along[:2], (hi[:2] - origin[:2]) / along[:2]], axis=0)
-    h = np.linspace(np.nanmax(t[0]), np.nanmin(t[1]), n)
+    h = np.linspace(*_chord(origin, along, lo, hi), n)
     elev = np.linspace(-hi[2], -lo[2], n)
     H, E = np.meshgrid(h, elev)
     P = np.asarray(origin, float) + H.reshape(-1, 1) * np.asarray(along, float)
     P[:, 2] = -E.ravel()
     return H, E, P
+
+
+def section_series(sec, n, step, bounds, taken=()):
+    """`n` secciones paralelas a `sec` cada `step` m en perpendicular, repartidas a ambos lados de ella.
+    Se omiten las que quedan fuera de la planta del modelo; el punto de cada una va al medio de su tramo
+    dentro de la planta (section_grid exige que caiga dentro). Nombres «S-01», «S-02»… que no estén en
+    `taken`. -> [{name, x, y, azimuth, width}]"""
+    normal, o, along = scene.section_plane(sec, bounds)
+    lo, hi = np.array(bounds).reshape(3, 2).T
+    side = np.array([[x, y, 0.0] for x in (lo[0], hi[0]) for y in (lo[1], hi[1])]) @ normal - o @ normal
+    out, k = [], 1
+    for d in (np.arange(n) - (n - 1) / 2) * step:
+        if not side.min() + 1e-6 < d < side.max() - 1e-6:  # la línea no corta la planta (o solo el borde)
+            continue
+        q = o + d * normal
+        q = q + along * np.mean(_chord(q, along, lo, hi))
+        while f"S-{k:02d}" in taken:
+            k += 1
+        out.append({"name": f"S-{k:02d}", "x": float(q[0]), "y": float(q[1]),
+                    "azimuth": float(sec["azimuth"]), "width": float(sec["width"])})
+        k += 1
+    return out
 
 
 def hole_traces(project, origin, normal, tol):
@@ -112,6 +139,25 @@ class SectionView(QtWidgets.QWidget):
         bar2.addStretch(1)
         bar2.addWidget(vol)
         v.addLayout(bar2)
+        bar3 = QtWidgets.QHBoxLayout()  # secciones guardadas (cfg["sections"]), en serie y lámina PDF
+        self.saved = QtWidgets.QComboBox(minimumContentsLength=12, placeholderText="— ninguna —")
+        self.saved.setToolTip("Secciones guardadas: elegir una la vuelve la sección activa")
+        save = QtWidgets.QPushButton("Guardar sección…")
+        drop = QtWidgets.QPushButton("Quitar")
+        series = QtWidgets.QPushButton("Serie…")
+        series.setToolTip("Secciones paralelas a la activa, cada N m, dentro de la planta del modelo")
+        sheet = QtWidgets.QPushButton("Lámina PDF…")
+        sheet.setToolTip("Lámina para imprimir (A4 apaisado, escala 1:N, sin exageración vertical)")
+        for w in (QtWidgets.QLabel("Secciones"), self.saved, save, drop, series):
+            bar3.addWidget(w)
+        bar3.addStretch(1)
+        bar3.addWidget(sheet)
+        v.addLayout(bar3)
+        self.saved.activated.connect(self._use_section)
+        save.clicked.connect(self._save_section)
+        drop.clicked.connect(self._drop_section)
+        series.clicked.connect(self._series)
+        sheet.clicked.connect(self._export_sheet)
         from pyvistaqt import QtInteractor
 
         self.ve = QtWidgets.QDoubleSpinBox(minimum=1, maximum=5, singleStep=0.5, value=1, decimals=1, prefix="V ×")
@@ -139,6 +185,7 @@ class SectionView(QtWidgets.QWidget):
     # -- datos ----------------------------------------------------------------------
     def refresh(self):
         p = self.win.project
+        self._fill_sections(self.saved.currentText())
         self.unit.clear()
         self.unit.addItems(p.strat[1:])
         if p.model is not None:  # sección guardada en el proyecto (x/y None = centro del modelo)
@@ -356,6 +403,117 @@ class SectionView(QtWidgets.QWidget):
             self.win.log(f"Volumen {d.value()['name']}: {d.value()['top']} → {d.value()['bottom']}")
             self.win.rebuild()
 
+    # -- secciones guardadas --------------------------------------------------------
+    def _fill_sections(self, keep=""):
+        names = [s["name"] for s in self.win.project.cfg["sections"]]
+        self.saved.blockSignals(True)
+        self.saved.clear()
+        self.saved.addItems(names)
+        self.saved.setCurrentIndex(names.index(keep) if keep in names else -1)
+        self.saved.blockSignals(False)
+
+    def _use_section(self, i):
+        p = self.win.project
+        if p is None or p.model is None or i < 0:
+            return
+        p.cfg["section"] = {k: p.cfg["sections"][i][k] for k in ("x", "y", "azimuth", "width")}
+        unit = self.unit.currentText()  # refresh() rellena la lista de unidades: conservar la de «Trazar contacto»
+        self.refresh()
+        self.unit.setCurrentText(unit)
+
+    def _store(self, new):
+        """Agrega secciones; la de un nombre que ya existe lo reemplaza. Lista nueva: no toca DEFAULTS."""
+        p, names = self.win.project, {s["name"] for s in new}
+        p.cfg["sections"] = [s for s in p.cfg["sections"] if s["name"] not in names] + new
+        self._fill_sections(new[0]["name"] if len(new) == 1 else self.saved.currentText())
+
+    def _save_section(self):
+        p = self.win.project
+        if p is None or p.model is None:
+            return
+        name, ok = QtWidgets.QInputDialog.getText(self, "Guardar sección", "Nombre (si ya existe, se reemplaza):",
+                                                  text=self.saved.currentText() or f"Sección {len(p.cfg['sections']) + 1}")
+        if ok and name.strip():
+            self._plane()
+            self._store([{"name": name.strip(), **p.cfg["section"]}])
+            self.win.log(f"Sección guardada: {name.strip()}")
+
+    def _drop_section(self):
+        p, name = self.win.project, self.saved.currentText()
+        if p is None or self.saved.currentIndex() < 0:
+            return
+        p.cfg["sections"] = [s for s in p.cfg["sections"] if s["name"] != name]
+        self._fill_sections()
+        self.win.log(f"Sección quitada: {name}")
+
+    def _series(self):
+        p = self.win.project
+        if p is None or p.model is None:
+            return
+        d = QtWidgets.QDialog(self)
+        d.setWindowTitle("Serie de secciones")
+        f = QtWidgets.QFormLayout(d)
+        n = QtWidgets.QSpinBox(minimum=2, maximum=99, value=5)
+        step = QtWidgets.QDoubleSpinBox(minimum=1, maximum=1e5, value=50, decimals=0, suffix=" m")
+        f.addRow(QtWidgets.QLabel("Paralelas a la sección activa, repartidas a ambos lados de ella.\n"
+                                  "Se omiten las que caen fuera de la planta del modelo.", objectName="Muted"))
+        f.addRow("Número de secciones", n)
+        f.addRow("Separación", step)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        f.addRow(bb)
+        if not d.exec():
+            return
+        self._plane()
+        new = section_series(p.cfg["section"], n.value(), step.value(), p.model.grid.bounds,
+                             [s["name"] for s in p.cfg["sections"]])
+        if new:
+            self._store(new)
+        self.win.log(f"Serie: {len(new)} secciones cada {step.value():g} m"
+                     + (f" ({new[0]['name']} a {new[-1]['name']})" if new else "")
+                     + (f"; {n.value() - len(new)} fuera del modelo" if len(new) < n.value() else ""))
+
+    def _export_sheet(self):
+        p = self.win.project
+        if p is None or p.model is None:
+            return
+        self._plane()
+        cur, keys = p.cfg["section"], ("x", "y", "azimuth", "width")
+        sel = next((s for s in p.cfg["sections"] if s["name"] == self.saved.currentText()), None)
+        # la elegida, si no se movió desde entonces (los controles redondean al metro)
+        if sel is None or not np.allclose([sel[k] for k in keys], [cur[k] for k in keys], rtol=0, atol=0.51):
+            sel = {"name": "Sección activa", **cur}
+        secs = [sel]
+        if p.cfg["sections"]:
+            box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, "Lámina PDF",
+                                        "¿Qué secciones exportar? Una página por sección.", parent=self)
+            one = box.addButton(sel["name"], QtWidgets.QMessageBox.AcceptRole)
+            every = box.addButton(f"Todas las guardadas ({len(p.cfg['sections'])})", QtWidgets.QMessageBox.AcceptRole)
+            box.addButton(QtWidgets.QMessageBox.Cancel)
+            box.exec()
+            if box.clickedButton() is every:
+                secs = p.cfg["sections"]
+            elif box.clickedButton() is not one:
+                return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Lámina PDF", "secciones.pdf", "PDF (*.pdf)")
+        if not path:
+            return
+        from .section_sheet import export_sections_pdf
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            export_sections_pdf(p, secs, path)
+            err = None
+        except OSError as e:  # p. ej. el PDF está abierto en otro programa
+            err = e
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        if err:
+            QtWidgets.QMessageBox.critical(self, "GeoForm", f"No se pudo escribir el PDF: {err}")
+            return
+        self.win.log(f"Lámina PDF ({len(secs)} {'página' if len(secs) == 1 else 'páginas'}): {path}")
+
 
 def demo():
     """Sección oblicua: azimut 90 = E-O de siempre, 180 = N-S, 45 corta y tiene caras."""
@@ -387,7 +545,21 @@ def demo():
     assert np.allclose((P - o)[:, :2] @ n[:2], 0) and np.ptp(H) > 0
     tr = hole_traces(p, o, n, 25.0)
     assert tr and all(np.abs((q - o) @ n).max() < 1e-6 for q, _ in tr)
-    print(f"section2d: OK  caras a 45°: {len(faces)} unidades, {len(tr)} tramos de sondaje")
+    # serie: 5 cada 50 m desde azimut 90 (normal = norte) -> paralelas, a 50 m exactos, centradas en la activa
+    s0 = {"x": None, "y": None, "azimuth": 90.0, "width": 25.0}
+    ser = section_series(s0, 5, 50.0, b)
+    assert [s["name"] for s in ser] == ["S-01", "S-02", "S-03", "S-04", "S-05"], ser
+    assert all(s["azimuth"] == 90.0 and s["width"] == 25.0 for s in ser)
+    assert np.allclose([s["y"] for s in ser], (lo[1] + hi[1]) / 2 + np.array([-100, -50, 0, 50, 100]), atol=1e-9)
+    assert all(lo[0] < s["x"] < hi[0] for s in ser)  # el punto queda dentro: section_grid no lo mueve
+    # la planta mide 570 m en Y: de 15 cada 50 m solo 11 quedan a menos de 285 m del centro
+    assert np.isclose(hi[1] - lo[1], 570.0) and len(section_series(s0, 15, 50.0, b)) == 11
+    assert [s["name"] for s in section_series(s0, 2, 50.0, b, taken={"S-01", "S-03"})] == ["S-02", "S-04"]
+    ob = section_series({"x": None, "y": None, "azimuth": 30.0, "width": 10.0}, 4, 75.0, b)  # oblicua
+    n30 = scene.section_plane(ob[0], b)[0]
+    assert len(ob) == 4 and np.allclose(np.diff([[s["x"], s["y"], 0.0] @ n30 for s in ob]), 75.0, atol=1e-9)
+    assert all(lo[0] < s["x"] < hi[0] and lo[1] < s["y"] < hi[1] for s in ob)
+    print(f"section2d: OK  caras a 45°: {len(faces)} unidades, {len(tr)} tramos de sondaje; serie de {len(ser)}")
 
 
 if __name__ == "__main__":

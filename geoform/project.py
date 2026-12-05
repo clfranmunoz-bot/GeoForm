@@ -53,6 +53,7 @@ DEFAULTS = {
     "interval_edits": [],          # [{hole, from, to, lithology}] tramos reasignados al cargar (el CSV no cambia)
     "planned_holes": [],           # [{name, x, y, elev (None = terreno), azimuth, dip, length}] sondajes propuestos
     "indicator_cutoffs": [],       # kriging de indicadores: P(ley ≥ corte) por bloque, una por corte (vacío = no calcula)
+    "sections": [],                # [{name, x, y, azimuth, width}] secciones guardadas del Perfil 2D (la activa es "section")
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -495,10 +496,12 @@ def demo():
     lo, _, hi = p.sim_percentiles()
     assert lo <= hi and 0 <= np.nanmin(p.blocks.cell_data["prob"]) <= np.nanmax(p.blocks.cell_data["prob"]) <= 1
     with tempfile.TemporaryDirectory() as tmp:
+        p.cfg["sections"] = [{"name": "S-01", "x": 1250.5, "y": 2300.25, "azimuth": 45.0, "width": 30.0}]
         q = Project.open(p.save(os.path.join(tmp, "x.geoform")))
         assert json.dumps(q.cfg["faults"]) == json.dumps(p.cfg["faults"]) and os.path.exists(q.file("collars"))
+        assert q.cfg["sections"] == p.cfg["sections"] and DEFAULTS["sections"] == []  # secciones guardadas
         # .geoform antiguo, sin las claves nuevas: toma los valores por defecto y carga igual
-        old = {k: v for k, v in q.cfg.items() if k not in ("contacts", "lith_groups", "soft_boundary", "interval_edits")}
+        old = {k: v for k, v in q.cfg.items() if k not in ("contacts", "lith_groups", "soft_boundary", "interval_edits", "sections")}
         with open(os.path.join(tmp, "viejo.geoform"), "w", encoding="utf-8") as fh:
             json.dump(old, fh)
         o = Project.open(fh.name)
@@ -510,6 +513,7 @@ def demo():
         r = Project.open(o.save(os.path.join(tmp, "tramos.geoform")))
         r.log = lambda *_: None
         assert r.cfg["interval_edits"] == e.cfg["interval_edits"][:2] and r.load().intervals == e.intervals
+        assert o.cfg["sections"] == []
         assert all("points" not in f for f in o.cfg["faults"])  # fallas planas: sin la clave nueva
         # falla por puntos: guardar y abrir los conserva tal cual
         pts = [[1300.0, 2250.0, 450.0], [1360.0, 2300.0, 380.0], [1320.0, 2330.0, 300.0], [1280.0, 2260.0, 330.0]]
