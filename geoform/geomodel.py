@@ -61,10 +61,63 @@ def aniso_matrix(bearing=0.0, plunge=0.0, ratios=(1.0, 1.0, 1.0)):
     return np.array([u, v, np.cross(u, v)]) / np.asarray(ratios, float)[:, None]
 
 
-def fit_field(pts, vals, degree=1, A=None):
+class Spheroidal:
+    """Interpolante de alcance finito: kriging dual con covarianza esférica
+    C(h) = meseta·(1 − 1,5·h/a + 0,5·(h/a)³) si h < a, 0 si h ≥ a (definida positiva en 1D-3D),
+    + deriva polinomial de grado `degree` (0, 1 o 2). meseta = varianza de los datos; `smoothing` = pepita
+    en las mismas unidades² (se suma a la diagonal, como el smoothing de RBFInterpolator).
+    range_ = a en m; 0 = automático: la mitad de la diagonal de la caja de los datos.
+    f = Spheroidal(...); f(P) -> valores. Lejos (> a) de todos los datos el valor es la deriva."""
+
+    CHUNK = 4000  # filas por trozo al evaluar (memoria CHUNK × N)
+
+    def __init__(self, pts, vals, range_=0.0, smoothing=0.0, degree=1):
+        from scipy.spatial.distance import cdist
+
+        self.pts, vals = np.asarray(pts, float), np.asarray(vals, float)
+        self.a = range_ or 0.5 * float(np.linalg.norm(np.ptp(self.pts, axis=0))) or 1.0
+        self.sill = float(vals.var()) or 1.0
+        self.c0, self.degree = self.pts.mean(axis=0), degree
+        K = self._cov(cdist(self.pts, self.pts)) + smoothing * np.eye(len(vals))
+        Pm = self._poly(self.pts)
+        m = Pm.shape[1]
+        # shortcut: sistema denso O(N³); con >~10 mil puntos por campo hace falta vecindad local
+        M = np.block([[K, Pm], [Pm.T, np.zeros((m, m))]])
+        sol = np.linalg.solve(M, np.concatenate([vals, np.zeros(m)]))
+        self.w, self.b = sol[:len(vals)], sol[len(vals):]
+
+    def _cov(self, h):
+        r = np.minimum(h / self.a, 1.0)
+        return self.sill * (1 - 1.5 * r + 0.5 * r ** 3)
+
+    def _poly(self, X):
+        """Monomios de grado ≤ degree en coordenadas centradas y escaladas por el alcance (condicionamiento)."""
+        U = (np.asarray(X, float) - self.c0) / self.a
+        cols = [np.ones(len(U))]
+        for d in range(1, self.degree + 1):
+            cols += [np.prod(U[:, list(c)], axis=1) for c in itertools.combinations_with_replacement(range(U.shape[1]), d)]
+        return np.column_stack(cols)
+
+    def __call__(self, P):
+        from scipy.spatial.distance import cdist
+
+        P = np.asarray(P, float).reshape(-1, self.pts.shape[1])
+        out = np.empty(len(P))
+        for i in range(0, len(P), self.CHUNK):
+            Q = P[i:i + self.CHUNK]
+            out[i:i + self.CHUNK] = self._cov(cdist(Q, self.pts)) @ self.w + self._poly(Q) @ self.b
+        return out
+
+
+def fit_field(pts, vals, degree=1, A=None, interpolant="thin_plate", interpolant_range=0.0):
     """RBF thin-plate suavizado: campo C1 (sin conos en los pozos como el kernel lineal).
-    degree = drift (1 lineal, 2 cuadrático); A = matriz de anisotropía (aniso_matrix)."""
+    degree = drift (1 lineal, 2 cuadrático); A = matriz de anisotropía (aniso_matrix).
+    interpolant="spheroidal": Spheroidal (alcance interpolant_range m en el espacio isótropo; 0 = automático)."""
     pts, idx = np.unique(np.round(pts, 3), axis=0, return_index=True)
+    if interpolant == "spheroidal":
+        A_ = np.eye(pts.shape[1]) if A is None else A
+        f = Spheroidal(pts @ A_.T, vals[idx], interpolant_range, 2.0, degree)
+        return lambda P: f(np.asarray(P) @ A_.T)
     if A is None:
         return RBFInterpolator(pts, vals[idx], kernel="thin_plate_spline", smoothing=2.0, degree=degree)
     f = RBFInterpolator(pts @ A.T, vals[idx], kernel="thin_plate_spline", smoothing=2.0, degree=degree)
@@ -120,7 +173,8 @@ class GeoModel:
 
     def __init__(self, collars, surveys, intervals, strat, intrusions=(), faults=(), dem=None, cell=10.0,
                  picks=None, volumes=(), veins=(), mesh_refinement=1,
-                 drift="linear", anisotropy=None, contacts=None, fault_filter=0.0):
+                 drift="linear", anisotropy=None, contacts=None, fault_filter=0.0,
+                 interpolant="thin_plate", interpolant_range=0.0):
         """picks: {unidad: [[x, y, elev], ...]} contactos trazados a mano para el techo de la unidad.
         faults[i]["affects"]: unidades que la falla desplaza (falta o vacía = todas); las demás quedan
         continuas a través de ella (p. ej. una cobertura posterior). Intrusivos y vetas nunca se desplazan.
@@ -133,7 +187,10 @@ class GeoModel:
         contacts: {unidad de strat: "deposit" | "erosion"} tipo de la BASE de la unidad (falta = deposit).
         Depósito: se acomoda sobre lo existente (el contacto no corta a las unidades más antiguas).
         Erosión (discordancia): las unidades más antiguas quedan truncadas bajo esa base.
+        interpolant: "thin_plate" (TPS, alcance infinito) | "spheroidal" (Spheroidal, alcance finito) en los
+        contactos, intrusivos y vetas; interpolant_range: alcance en m (0 = automático, ver Spheroidal).
         """
+        self.interpolant, self.interpolant_range = interpolant, interpolant_range
         self.contacts = contacts or {}
         self.fault_filter = fault_filter
         self.collars, self.surveys, self.intervals = collars, surveys, intervals
@@ -194,7 +251,11 @@ class GeoModel:
                 m = np.min([s * v for s, v in zip(key, fv)], axis=0) > 0 if fv else np.ones(len(pts), bool)
                 sel = m if m.sum() >= 6 else np.ones(len(pts), bool)
                 xy, idx = np.unique(np.round(pts[sel, :2], 2), axis=0, return_index=True)
-                if self.A2 is None:
+                if self.interpolant == "spheroidal":
+                    A2 = np.eye(2) if self.A2 is None else self.A2
+                    g0 = Spheroidal(xy @ A2.T, zc[sel][idx], self.interpolant_range, 1.0, self.degree)
+                    g = lambda q, g0=g0, A2=A2: g0(q @ A2.T)
+                elif self.A2 is None:
                     g = RBFInterpolator(xy, zc[sel][idx], kernel="thin_plate_spline", smoothing=1.0, degree=self.degree)
                 else:
                     g0 = RBFInterpolator(xy @ self.A2.T, zc[sel][idx], kernel="thin_plate_spline", smoothing=1.0, degree=self.degree)
@@ -226,7 +287,7 @@ class GeoModel:
         step = 2 * self.cell
         axes = [np.arange(lo[i], hi[i] + step, step) for i in range(3)]
         G = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
-        coarse = fit_field(pts[keep], vals[keep], self.degree, self.A)(G).reshape([len(a) for a in axes])
+        coarse = fit_field(pts[keep], vals[keep], self.degree, self.A, self.interpolant, self.interpolant_range)(G).reshape([len(a) for a in axes])
         out[near] = RegularGridInterpolator(axes, coarse)(P[near])
         return out
 
@@ -255,11 +316,17 @@ class GeoModel:
         a, b = (hw - c) @ n, (fw - c) @ n
         top, bot = np.maximum(a, b), np.minimum(a, b)  # lado + / lado - del plano medio
         kw = dict(kernel="thin_plate_spline", smoothing=1.0, degree=self.degree)
+        if self.interpolant == "spheroidal":
+            def fit(x, v):
+                return Spheroidal(x, v, self.interpolant_range, 1.0, self.degree)
+        else:
+            def fit(x, v):
+                return RBFInterpolator(x, v, **kw)
         tree = cKDTree(uv)
         spacing = np.median(tree.query(uv, k=2)[0][:, 1])
         from scipy.spatial import Delaunay
         return {"c": c, "e1": e1, "e2": e2, "n": n, "uv": uv, "tree": tree, "R": 0.5 * spacing, "hull": Delaunay(uv),
-                "top": RBFInterpolator(uv, top, **kw), "bot": RBFInterpolator(uv, bot, **kw)}
+                "top": fit(uv, top), "bot": fit(uv, bot)}
 
     def _vein_field(self, V, P):
         """>0 dentro de la veta (metros), acotado lateralmente."""
@@ -700,6 +767,37 @@ def demo():
     thf = fault_throw(mf, 0)
     for (name, (med, iqr, n)), true in zip(thf.items(), (0.0, synth.THROW, synth.THROW)):
         assert n > 30 and abs(med - true) < mf.cell, (name, med, iqr, n)
+    # interpolante esferoidal (kriging dual, covarianza esférica). (a) exacto en los datos con pepita 0
+    rs = np.random.default_rng(7)
+    X = np.round(rs.uniform(0, 100, (40, 3)), 3)  # fit_field redondea al mm
+    y = np.sin(X[:, 0] / 15) + X[:, 1] / 50 - (X[:, 2] / 40) ** 2
+    sp = Spheroidal(X, y, 60.0, 0.0, 1)
+    assert np.abs(sp(X) - y).max() < 1e-6, np.abs(sp(X) - y).max()
+    assert np.allclose(sp._cov(np.array([0.0, 30.0, 60.0, 90.0])), [y.var(), y.var() * 0.3125, 0.0, 0.0], rtol=1e-12, atol=0)
+    # (b) alcance finito, deriva constante: a más de `a` de todos los datos vale la media de mínimos cuadrados
+    # generalizados 1ᵀK⁻¹y / 1ᵀK⁻¹1 (la deriva), igual en dos puntos lejanos distintos
+    Xb = np.array([[0.0, 0, 0], [10, 0, 0], [0, 25, 0], [40, 40, 5]])
+    yb = np.array([1.0, 3.0, -2.0, 7.0])
+    sb = Spheroidal(Xb, yb, 50.0, 0.0, 0)
+    from scipy.spatial.distance import cdist
+    Ki = np.linalg.inv(sb._cov(cdist(Xb, Xb)))
+    gls = Ki.sum(axis=0) @ yb / Ki.sum()
+    far = sb(np.array([[500.0, 0, 0], [-300, 800, 50]]))
+    assert np.allclose(far, gls, atol=1e-9) and abs(far[0] - far[1]) < 1e-12 and abs(gls - yb.mean()) > 0.1, (far, gls)
+    # dos datos a más de `a` entre sí: K diagonal -> la deriva es la media aritmética exacta
+    assert abs(Spheroidal(Xb[[0, 3]], yb[[0, 3]], 50.0, 0.0, 0)([[900.0, 900, 900]])[0] - 4.0) < 1e-12
+    # (c) deriva lineal: una función lineal se reproduce exacta en todas partes (también con pepita y anisotropía)
+    lin = lambda P: 3.0 + 0.2 * P[:, 0] - 0.5 * P[:, 1] + 0.1 * P[:, 2]  # noqa: E731
+    Q = rs.uniform(-500, 600, (50, 3))
+    assert np.abs(Spheroidal(X, lin(X), 60.0, 1.0, 1)(Q) - lin(Q)).max() < 1e-6
+    fa = fit_field(X, lin(X), 1, aniso_matrix(30, 10, (3, 2, 1)), "spheroidal", 60.0)
+    assert np.abs(fa(Q) - lin(Q)).max() < 1e-6 and len(fa(np.empty((0, 3)))) == 0
+    # (d) el modelo sintético completo con el esferoidal (alcance automático) reproduce la litología como el TPS
+    ms = GeoModel(collars, surveys, intervals, synth.STRAT, [synth.INTRUSION], [synth.FAULT],
+                  dem=dem, cell=12.0, veins=[synth.VEIN], interpolant="spheroidal").build()
+    acc_s = float((np.array(ms.units)[ms.label_at(p_m)] == truth[ok]).mean())
+    assert acc_s > 0.85, acc_s
+    print(f"geomodel: esferoidal acierto {acc_s:.1%} (thin-plate {acc:.1%})")
     print(f"geomodel: OK  acierto litologico {acc:.1%} en {ok.sum()} puntos; veta {vein_hit:.0%}; "
           + ", ".join(f"{u} {v / 1e6:.1f} Mm3" for u, v in vols.items())
           + f"\n  discordancia: {above.sum()} nodos sobre la base erosiva; unidades antiguas ahí: erosión 0, "

@@ -11,6 +11,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from pyvistaqt import QtInteractor
 
 from . import scene, theme
+from .estimation import parse_cutoffs
 from .project import Project
 from .scene import DEFAULT_ON
 
@@ -1459,6 +1460,17 @@ class ParametersDialog(QtWidgets.QDialog):
         self.drift.setCurrentText(project.cfg["drift"])
         self.drift.setToolTip("Tendencia del RBF: lineal (estándar) o cuadrática (contactos curvos lejos de los datos)")
         f.addRow("Drift", self.drift)
+        self.interp = QtWidgets.QComboBox()
+        self.interp.addItem("placa delgada", "thin_plate")
+        self.interp.addItem("esferoidal (alcance finito)", "spheroidal")
+        self.interp.setCurrentIndex(max(0, self.interp.findData(project.cfg["interpolant"])))
+        self.interp.setToolTip("Placa delgada: cada dato influye sin límite. Esferoidal: covarianza esférica, "
+                               "un dato no influye más allá del alcance (lejos de los datos manda la tendencia)")
+        f.addRow("Interpolante", self.interp)
+        self.interp_range = QtWidgets.QDoubleSpinBox(minimum=0, maximum=100000, decimals=0,
+                                                     value=project.cfg["interpolant_range"], suffix=" m")
+        self.interp_range.setToolTip("Alcance del interpolante esferoidal; 0 = automático (mitad de la diagonal de los datos)")
+        f.addRow("Alcance (m)", self.interp_range)
         an = project.cfg["anisotropy"]
         self.bearing = QtWidgets.QDoubleSpinBox(minimum=0, maximum=360, decimals=0, value=an["bearing"], suffix="°")
         f.addRow("Rumbo eje mayor", self.bearing)
@@ -1475,10 +1487,16 @@ class ParametersDialog(QtWidgets.QDialog):
         self.method.setToolTip("Kriging ordinario, inverso de la distancia, vecino más cercano o kriging simple "
                                "(media conocida = media de los compósitos del dominio)")
         f.addRow("Método de estimación", self.method)
-        self.ind_cutoffs = QtWidgets.QLineEdit(", ".join(f"{x:g}" for x in project.cfg["indicator_cutoffs"]))
-        self.ind_cutoffs.setToolTip("Leyes de corte del kriging de indicadores: «0.5, 1» o «0,5; 1». Una capa "
-                                    "«Probabilidad ≥ corte» y una fila en el reporte por corte. Vacío = no calcular")
+        self.ind_cutoffs = QtWidgets.QLineEdit("; ".join(f"{x:g}" for x in project.cfg["indicator_cutoffs"]))
+        self.ind_cutoffs.setToolTip("Leyes de corte del kriging de indicadores, separadas por «;» o espacios: «0.5; 1» "
+                                    "o «0,5; 1» (coma o punto decimal; «0,5» es un solo corte). Una coma seguida de "
+                                    "espacio también separa («0.5, 1»). Una capa «Probabilidad ≥ corte» y una fila en "
+                                    "el reporte por corte. Vacío = no calcular")
         f.addRow("Cortes de indicador", self.ind_cutoffs)
+        self.shell_cutoffs = QtWidgets.QLineEdit("; ".join(f"{x:g}" for x in project.cfg["grade_shells"]))
+        self.shell_cutoffs.setToolTip("Leyes de corte de las envolventes (RBF del indicador ley ≥ corte, isosuperficie "
+                                      "0,5), separadas por «;» o espacios: «0,5; 1». Vacío = no calcular")
+        f.addRow("Envolventes de ley (cortes)", self.shell_cutoffs)
         self.sims = QtWidgets.QSpinBox(minimum=0, maximum=200, value=project.cfg["simulations"])
         self.sims.setToolTip("Realizaciones de simulación gaussiana secuencial (0 = no simular); "
                              "da P(ley ≥ primera envolvente) por bloque y P10/P50/P90 del tonelaje")
@@ -1588,12 +1606,18 @@ class ParametersDialog(QtWidgets.QDialog):
         c["mesh_refinement"] = self.mesh_ref.value()
         c["method"] = self.method.currentData() or self.method.currentText()
         t = self.ind_cutoffs.text()
-        try:  # «0.5, 1» o, con punto y coma entre cortes, coma decimal «0,5; 1»
-            c["indicator_cutoffs"] = [float(x.replace(",", ".")) for x in t.split(";" if ";" in t else ",") if x.strip()]
+        try:  # «0.5; 1», «0,5; 1», «0.5 1» o el formato antiguo «0.5, 1» (ver estimation.parse_cutoffs)
+            c["indicator_cutoffs"] = parse_cutoffs(t)
         except ValueError:  # texto que no es una lista de números: se conservan los cortes anteriores
             QtWidgets.QMessageBox.warning(self, "GeoForm", f"Cortes de indicador no válidos: «{t}». "
-                                                           "Escribe p. ej. «0.5, 1» o «0,5; 1».")
+                                                           "Escribe p. ej. «0.5; 1» o «0,5; 1».")
+        try:
+            c["grade_shells"] = parse_cutoffs(self.shell_cutoffs.text())
+        except ValueError:  # se conservan los cortes anteriores
+            QtWidgets.QMessageBox.warning(self, "GeoForm", f"Envolventes de ley no válidas: «{self.shell_cutoffs.text()}». "
+                                                           "Escribe p. ej. «0,5; 1».")
         c["drift"] = self.drift.currentText()
+        c["interpolant"], c["interpolant_range"] = self.interp.currentData(), self.interp_range.value()
         r = [float(x) for x in self.ratios.text().replace(";", ",").split(",") if x.strip()]
         c["anisotropy"] = {"bearing": self.bearing.value(), "plunge": self.plunge.value(),
                            "ratios": r if len(r) == 3 and min(r) > 0 else [1.0, 1.0, 1.0]}

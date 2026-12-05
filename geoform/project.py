@@ -55,6 +55,8 @@ DEFAULTS = {
     "indicator_cutoffs": [],       # kriging de indicadores: P(ley ≥ corte) por bloque, una por corte (vacío = no calcula)
     "sections": [],                # [{name, x, y, azimuth, width}] secciones guardadas del Perfil 2D (la activa es "section")
     "fault_filter": 3.0,           # m: descarta contactos de sondaje a menos de esto de una falla que los desplaza (0 = no)
+    "interpolant": "thin_plate", "interpolant_range": 0.0,  # RBF del modelo geológico: thin_plate | spheroidal (alcance m, 0 = auto)
+    "grade_shells": [],            # envolventes de ley por RBF de indicador: cortes de ley (vacío = no calcula)
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -69,6 +71,7 @@ class Project:
         self.model = self.blocks = self.vario = None
         self.pit = self.xval = self.sims = None
         self.comp = self.all_comp = None
+        self.grade_shells = {}  # {corte: (campo por bloque, volumen m³, malla)} envolventes de indicador
         self.log = print
 
     # -- E/S ------------------------------------------------------------------------
@@ -126,6 +129,14 @@ class Project:
                 self.strat.insert(next((i for i, s in enumerate(self.strat)
                                         if s in units and units.index(s) > units.index(u)), len(self.strat)), u)
         self.units = self.strat + list(intr) + [v for v in veins if v in units]
+        for f in self.cfg["faults"]:  # «Afecta a» mal escrito o de una sola capa: la falla no desplazaría nada, sin aviso
+            aff = f.get("affects") or []
+            bad = [u for u in aff if u not in self.units]
+            if bad:
+                self.log(f"Falla {f['name']}: «Afecta a» nombra unidades que no existen ({', '.join(bad)})")
+            if aff and not any(u in aff for u in self.units[len(self.strat):]) and not any(
+                    x in aff and y in aff for x, y in zip(self.strat, self.strat[1:])):
+                self.log(f"Falla {f['name']}: no desplaza nada (un contacto se desplaza si sus dos unidades están en «Afecta a»)")
         self.assays = load_assays(self.file("assays"), self.cfg["element"], mp.get("assays"), self.collars,
                                   self.problems) if self.file("assays") else None
         if self.problems:
@@ -149,8 +160,10 @@ class Project:
                               self.cfg["picks"], self.cfg["volumes"], self.units[len(self.strat) + len(self.cfg["intrusions"]):],
                               mesh_refinement=self.cfg["mesh_refinement"], drift=self.cfg["drift"],
                               anisotropy=self.cfg["anisotropy"], contacts=self.cfg["contacts"],
-                              fault_filter=self.cfg["fault_filter"]).build()
+                              fault_filter=self.cfg["fault_filter"],
+                              interpolant=self.cfg["interpolant"], interpolant_range=self.cfg["interpolant_range"]).build()
         self.blocks = self.vario = self.comp = self.all_comp = self.pit = self.xval = self.sims = None
+        self.grade_shells = {}
         if estimate and self.assays:
             self.estimate()
         return self
@@ -196,9 +209,14 @@ class Project:
             self.blocks = domain_block_model(self.model, dom, ex, ev, eh, tuple(self.cfg["block"]), self.vario,
                                              self.cfg["method"], self.cfg["search"])
             # validación cruzada solo con compósitos del dominio: valida el variograma, que se ajusta con ellos
-            self.xval = cross_validate(xyz, vals, self.vario)
+            # misma búsqueda y método que los bloques; kriging simple con la media de los bloques (la de ev)
+            self.xval = cross_validate(xyz, vals, self.vario, search=self.cfg["search"], method=self.cfg["method"],
+                                       mean=float(np.mean(ev)))
             self.log("Validación cruzada: " + ", ".join(f"{k} {v:.3f}" for k, v in self.xval[2].items()))
+            if len(self.xval[0]) == 0:  # la búsqueda no estimó ningún compósito: sin gráfico de validación
+                self.xval = None
             self.indicators()
+            self.envelopes()
             if self.cfg["simulations"]:
                 self.simulate()
             self.pit = optimize(self, self.cfg["pit"])
@@ -230,16 +248,39 @@ class Project:
         """Kriging de indicadores en los bloques del dominio: cell_data 'prob_<corte>' = P(ley ≥ corte) por cada corte
         de cfg["indicator_cutoffs"] (vacío = nada). Usa las leyes sin top-cut: el indicador no lo necesita y un corte
         sobre el top-cut daría 0 en todo."""
-        from .estimation import indicator_kriging
+        from .estimation import indicator_kriging, order_relations
 
         b = self.blocks
         m = b.cell_data["domain"] > 0
         centers = np.asarray(b.cell_centers().points)[m]
-        for c in self.cfg["indicator_cutoffs"]:
-            p = np.full(b.n_cells, np.nan)
-            p[m] = indicator_kriging(self.comp[0], self.comp_raw, centers, c, self.vario, self.cfg["search"])
+        cuts = sorted(set(self.cfg["indicator_cutoffs"]))  # la corrección de orden pide cortes crecientes
+        raw = np.full((b.n_cells, len(cuts)), np.nan)
+        for j, c in enumerate(cuts):
+            raw[m, j] = indicator_kriging(self.comp[0], self.comp_raw, centers, c, self.vario, self.cfg["search"])
+        fixed = order_relations(raw)
+        if len(cuts) > 1:
+            d = np.abs(fixed - raw)
+            self.log(f"Relaciones de orden entre cortes: {int((np.nan_to_num(d) > 0).any(axis=1).sum())} bloques "
+                     f"corregidos, corrección máxima {np.nanmax(d, initial=0):.3f}")
+        for j, c in enumerate(cuts):
+            p = fixed[:, j].copy()  # columna contigua para VTK
             b.cell_data[f"prob_{c:g}"] = p
             self.log(f"Kriging de indicadores {self.cfg['element']} ≥ {c:g}: probabilidad media {np.nanmean(p):.2f}")
+
+    def envelopes(self):
+        """Envolventes de ley por RBF de indicador (grade_shell.indicator_shell), una por corte de cfg["grade_shells"]
+        (vacío = nada). Compósitos de TODO el modelo sin top-cut (self.all_comp, como las envolventes numéricas): los
+        del dominio son casi todos ≥ corte en el demo y no cerrarían la envolvente. Anisotropía de los RBF geológicos.
+        Grilla de bloques del proyecto; el volumen cuenta solo los bloques bajo la topografía."""
+        from .grade_shell import indicator_shell
+
+        c = np.asarray(self.blocks.cell_centers().points)
+        under = self.model.topo(c) >= 0
+        self.grade_shells = {}
+        for k in self.cfg["grade_shells"]:
+            self.grade_shells[k] = indicator_shell(*self.all_comp, k, self.blocks, under, A=self.model.A)
+            self.log(f"Envolvente de ley {self.cfg['element']} ≥ {k:g} (RBF de indicador): "
+                     f"{self.grade_shells[k][1]:,.0f} m³")
 
     def indicator_probs(self):
         """[(corte, P(ley ≥ corte) por bloque)] de los cortes de indicador ya estimados en el modelo de bloques."""
@@ -342,6 +383,10 @@ class Project:
             lines += ["", "KRIGING DE INDICADORES  P(ley ≥ corte) por bloque",
                       f"{'Corte ' + el + un:>12}{'P media':>10}{'t con P ≥ 0,5':>18}"]
             lines += [f"{c:>12.2f}{np.nanmean(p):>10.2f}{(p >= 0.5).sum() * bt:>18,.0f}" for c, p in ind]
+        if self.grade_shells:
+            lines += ["", "ENVOLVENTES DE LEY  RBF de indicador, isosuperficie 0,5 (compósitos de todo el modelo)",
+                      f"{'Corte ' + el + un:>12}{'Volumen (m3)':>16}"]
+            lines += [f"{c:>12.2f}{v:>16,.0f}" for c, (_f, v, _m) in self.grade_shells.items()]
         if self.pit is not None:
             s = self.pit[1]
             lines += ["", "PIT ÓPTIMO (clausura máxima / Lerchs-Grossmann)",
@@ -547,11 +592,103 @@ def demo():
         assert r.cfg["faults"][0]["affects"] == aff, r.cfg["faults"]
         r.cfg["lith_groups"], r.log = {"Volcanico": "Secuencia", "Sedimentario": "Secuencia"}, lambda *_: None
         assert r.load().cfg["faults"][0]["affects"] == ["Secuencia", "Basamento"], r.cfg["faults"]
+        msgs = []  # con unidades contiguas no avisa; un nombre mal escrito (queda una sola capa) sí
+        r.log = msgs.append
+        r.cfg["faults"] = [{**r.cfg["faults"][0], "affects": r.strat[-2:]}]
+        r.load()
+        assert not any("Afecta" in m or "desplaza" in m for m in msgs), (msgs, r.strat)
+        r.cfg["faults"] = [{**r.cfg["faults"][0], "affects": ["Secuensia", "Basamento"]}]
+        r.load()
+        assert sum("no existen (Secuensia)" in m for m in msgs) == 1 and sum("no desplaza nada" in m for m in msgs) == 1, msgs
+        r.log = lambda *_: None
         with open(os.path.join(tmp, "sin_filtro.geoform"), "w", encoding="utf-8") as fh:
             json.dump({k: v for k, v in old.items() if k != "fault_filter"}, fh)
         assert Project.open(fh.name).cfg["fault_filter"] == 3.0
+    # interpolante esferoidal: el demo construye, acierta en sondajes como el thin-plate (96,8 % con celda 15; el
+    # esferoidal mide 96,9 %, umbral 90 %) y sus volúmenes quedan a < 3 % de los de `before` (medido: Veta −1,6 %, resto < 1 %).
+    # Con el valor por defecto (thin_plate) los volúmenes son los de `before` (assert de arriba, rtol 1e-9).
+    assert DEFAULTS["interpolant"] == "thin_plate" and DEFAULTS["interpolant_range"] == 0.0
+    e = demo_project()
+    e.cfg.update(cell=15.0, interpolant="spheroidal")
+    e.log = lambda *_: None
+    ve = e.load().build(estimate=False).model.volumes()
+    acc_e = e.validation()[0]
+    assert acc_e >= 0.90 and list(ve) == list(before), (acc_e, ve)
+    assert all(abs(ve[u] - v) < 0.03 * v for u, v in before.items()), ve
+    with tempfile.TemporaryDirectory() as tmp:  # guardar/abrir conserva las claves; un .geoform sin ellas toma el TPS
+        e.cfg["interpolant_range"] = 250.0
+        r = Project.open(e.save(os.path.join(tmp, "esf.geoform")))
+        assert (r.cfg["interpolant"], r.cfg["interpolant_range"]) == ("spheroidal", 250.0), r.cfg
+        with open(os.path.join(tmp, "sin_interp.geoform"), "w", encoding="utf-8") as fh:
+            json.dump({k: v for k, v in r.cfg.items() if k not in ("interpolant", "interpolant_range")}, fh)
+        assert (Project.open(fh.name).cfg["interpolant"], Project.open(fh.name).cfg["interpolant_range"]) == ("thin_plate", 0.0)
+    print(f"project: esferoidal acierto en sondajes {acc_e:.1%}; "
+          + ", ".join(f"{u} {ve[u] / v - 1:+.2%}" for u, v in before.items()))
     rep = p.report()
     assert "FALLAS" in rep and "Techo Sedimentario" in rep, rep
+    # kriging de indicadores: orden entre cortes y columnas prob_<corte> en el CSV de bloques (2026-12-05)
+    import csv
+
+    from .export import write_block_csv
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(write_block_csv(p, os.path.join(tmp, "sin.csv")), newline="") as fh:
+            assert next(csv.reader(fh)) == ["X", "Y", "Z", "DX", "DY", "DZ", "LITO", "Cu", "DENSIDAD"]  # como antes
+        p.cfg["indicator_cutoffs"] = [1.0, 0.5]  # desordenados a propósito: se corrigen ordenados, el cfg no cambia
+        p.indicators()
+        assert p.cfg["indicator_cutoffs"] == [1.0, 0.5]
+        pr = np.column_stack([p.blocks.cell_data["prob_0.5"], p.blocks.cell_data["prob_1"]])
+        gk = p.blocks.cell_data["grade"]
+        assert np.isfinite(pr[np.isfinite(gk)]).all() and np.nanmin(pr) >= 0 and np.nanmax(pr) <= 1
+        assert (pr[np.isfinite(gk), 0] >= pr[np.isfinite(gk), 1]).all()  # P(≥ 0,5) ≥ P(≥ 1) en cada bloque
+        with open(write_block_csv(p, os.path.join(tmp, "con.csv")), newline="") as fh:
+            rows = list(csv.reader(fh))
+        assert rows[0][:9] == ["X", "Y", "Z", "DX", "DY", "DZ", "LITO", "Cu", "DENSIDAD"]
+        assert sorted(rows[0][9:]) == ["prob_0.5", "prob_1"], rows[0]
+        keep = (p.model.label_at(np.asarray(p.blocks.cell_centers().points)) >= 0) & np.isfinite(gk)
+        for col in ("prob_0.5", "prob_1"):
+            v = np.array([float(r[rows[0].index(col)]) for r in rows[1:]])
+            assert len(v) == keep.sum() and np.allclose(v, p.blocks.cell_data[col][keep], atol=5e-5), col
+        p.cfg["indicator_cutoffs"] = []
+    # envolventes de ley por RBF de indicador: por defecto nada (sin capas ni sección); con 0,5 y 1 la de mayor corte
+    # cabe en la de menor (volumen menor o igual), ambas cerradas, y las leyes de bloques no cambian
+    assert DEFAULTS["grade_shells"] == [] and p.grade_shells == {} and "ENVOLVENTES DE LEY" not in rep
+    keys0 = [k for k, *_ in scene.layers(p)]
+    assert not any(k.startswith("gshell:") for k in keys0), keys0
+    g1 = p.blocks.cell_data["grade"].copy()
+    p.cfg["grade_shells"] = [0.5, 1.0]
+    p.envelopes()
+    (f05, v05, m05), (f1, v1, m1) = p.grade_shells[0.5], p.grade_shells[1.0]
+    box = p.blocks.n_cells * float(np.prod(p.cfg["block"]))
+    assert 0 < v1 <= v05 < box and m05.n_open_edges == 0 == m1.n_open_edges, (v05, v1, box)
+    assert np.array_equal(p.blocks.cell_data["grade"], g1, equal_nan=True) and "ENVOLVENTES DE LEY" in p.report()
+    assert [k for k, *_ in scene.layers(p)] == keys0 + ["gshell:0.5", "gshell:1"], [k for k, *_ in scene.layers(p)]
+    with tempfile.TemporaryDirectory() as tmp:  # guardar y abrir conserva los cortes; sin la clave = []
+        q = Project.open(p.save(os.path.join(tmp, "envolventes.geoform")))
+        assert q.cfg["grade_shells"] == [0.5, 1.0], q.cfg["grade_shells"]
+        with open(os.path.join(tmp, "sin_envolventes.geoform"), "w", encoding="utf-8") as fh:
+            json.dump({k: v for k, v in q.cfg.items() if k != "grade_shells"}, fh)
+        assert Project.open(fh.name).cfg["grade_shells"] == []
+    print(f"envolventes de ley: ≥ 0,5 {v05:,.0f} m³ · ≥ 1 {v1:,.0f} m³")
+    # validación cruzada y clasificación con cfg["search"] y cfg["method"]: por defecto, los números de antes
+    # (2026-12-05: sesgo, R, RMSE; Medido / Indicado / Inferido en t)
+    from .estimation import classify, cross_validate
+    assert list(p.xval[2]) == ["sesgo", "R", "RMSE"] and np.allclose(
+        list(p.xval[2].values()), [0.006802932010766408, 0.7167581128682813, 0.2676751704918641], rtol=1e-9), p.xval[2]
+    assert [t for _c, t, _g, _m in p.classification()] == [4260600.0, 34981200.0, 1606500.0], p.classification()
+    # búsqueda cambiada + kriging simple: la xval y la clase de los bloques usan esa búsqueda y ese método
+    sr = {"min": 4, "max": 20, "radii": [150.0, 90.0, 45.0]}
+    p.cfg["search"], p.cfg["method"], p.cfg["simulations"] = sr, "simple_kriging", 0
+    p.estimate()
+    xs = cross_validate(*p.comp, p.vario, search=sr, method="simple_kriging", mean=float(np.mean(p.comp[1])))
+    assert p.xval[2] == xs[2] and p.xval[2]["RMSE"] != 0.2676751704918641, p.xval[2]
+    b = p.blocks
+    m = (b.cell_data["domain"] == 1) & np.isfinite(b.cell_data["grade"])
+    cs = classify(*p.comp, hids, np.asarray(b.cell_centers().points), m, p.vario, n=3, n_holes=5, k=3, search=sr)
+    assert np.array_equal(b.cell_data["class"], cs), (np.bincount(b.cell_data["class"]), np.bincount(cs))
+    p.cfg["search"] = {"min": 24, "max": 24, "radii": [1.0, 1.0, 1.0]}  # nada estimable: xval None, sin error
+    p.estimate()
+    assert p.xval is None and "FALLAS" in p.report()
     print(f"project: OK  borde blando {nb} 30 m: ley media de bloques {np.nanmean(g):.3f} -> {soft_mean:.3f}\n"
           + rep)
 

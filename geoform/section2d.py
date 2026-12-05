@@ -207,7 +207,11 @@ class SectionView(QtWidgets.QWidget):
     def _plane(self):
         """(normal, origen, dirección) de la sección de los controles; la guarda en cfg["section"]."""
         p = self.win.project
-        sec = {"x": self.x.value(), "y": self.y.value(), "azimuth": self.az.value(), "width": self.tol.value()}
+        old = p.cfg["section"]
+        # X/Y muestran metros enteros: si siguen mostrando el punto guardado, se conserva el exacto (el del PDF)
+        x, y = (old[k] if old.get(k) is not None and abs(w.value() - old[k]) <= 0.5 else w.value()
+                for k, w in (("x", self.x), ("y", self.y)))
+        sec = {"x": x, "y": y, "azimuth": self.az.value(), "width": self.tol.value()}
         p.cfg["section"] = sec
         return scene.section_plane(sec, p.model.grid.bounds)
 
@@ -559,6 +563,23 @@ def demo():
     n30 = scene.section_plane(ob[0], b)[0]
     assert len(ob) == 4 and np.allclose(np.diff([[s["x"], s["y"], 0.0] @ n30 for s in ob]), 75.0, atol=1e-9)
     assert all(lo[0] < s["x"] < hi[0] and lo[1] < s["y"] < hi[1] for s in ob)
+    # activar una sección guardada oblicua con punto no entero: la vista conserva el punto exacto (el del PDF)
+    from types import SimpleNamespace
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    win = SimpleNamespace(project=p, log=lambda *_: None, slice_on=SimpleNamespace(isChecked=lambda: False))
+    view = SectionView(win)
+    q = {"name": "Q", "x": lo[0] + 216.56, "y": lo[1] + 300.123, "azimuth": 45.0, "width": 25.0}
+    p.cfg["sections"] = [q]
+    view.refresh()
+    view._use_section(0)
+    assert p.cfg["section"] == {k: q[k] for k in ("x", "y", "azimuth", "width")}, p.cfg["section"]
+    view._sync_slider()  # pasa por _plane: sigue exacto
+    assert (p.cfg["section"]["x"], p.cfg["section"]["y"]) == (q["x"], q["y"])
+    view.x.setValue(view.x.value() + 3)  # mover el control sí cambia el punto
+    assert p.cfg["section"]["x"] == round(q["x"]) + 3, p.cfg["section"]
+    view.view.close()
+    app.processEvents()
     print(f"section2d: OK  caras a 45°: {len(faces)} unidades, {len(tr)} tramos de sondaje; serie de {len(ser)}")
 
 

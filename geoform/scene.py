@@ -238,6 +238,12 @@ def layers(project):
                             scalar_bar_args=sbar(f"P({project.cfg['element']} ≥ {c:g})"))
             out.append((f"blocks:ind:{c:g}", "Modelos de bloques", f"Probabilidad {project.cfg['element']} ≥ {c:g}", ind))
         out.append(("blocks", "Modelos de bloques", f"Kriging {project.cfg['element']} en {project.cfg['domain']}", blocks))
+    # envolventes de ley por RBF de indicador (cfg["grade_shells"]); "shell:" ya es de las envolventes numéricas
+    for i, (c, (_f, _v, mesh)) in enumerate(getattr(project, "grade_shells", {}).items()):
+        if mesh.n_points:  # corte sobre todas las leyes: sin envolvente que dibujar
+            out.append((f"gshell:{c:g}", "Envolventes de ley", f"Envolvente indicador {project.cfg['element']} ≥ {c:g}",
+                        lambda mesh=mesh, i=i: dict(mesh=flip(mesh), color=theme.SERIES[i % len(theme.SERIES)],
+                                                    opacity=0.45, **SOLID)))
     return out
 
 
