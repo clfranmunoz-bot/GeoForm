@@ -3,7 +3,7 @@ bloques restringido al dominio geológico y curva ley-tonelaje."""
 import numpy as np
 
 from .grade import composite
-from .kriging import ordinary_kriging_3d, ordinary_kriging_3d_variance
+from .kriging import ordinary_kriging_3d, ordinary_kriging_3d_variance, simple_kriging_3d
 from .model import _point_at_depth, hole_path
 
 # JORC classification categories (1-indexed in classify output)
@@ -44,13 +44,11 @@ def adjacent_units(intervals, unit):
     return n
 
 
-def contact_analysis(intervals, assays, a, b, length=10.0, bin=10.0, max_dist=100.0, topcut=None):
-    """Análisis de contacto A|B (borde duro o blando): ley media contra distancia, a lo largo del sondaje,
-    al contacto A|B más cercano; negativa del lado A, positiva del lado B. Cada compósito de `length` m
-    (como domain_composites, con top-cut opcional) de A o B usa solo contactos a los que llega sin cruzar
-    otra unidad. -> (centros de franja, ley media (NaN sin muestras), nº de muestras, nº de contactos A|B)."""
-    edges = np.arange(-max_dist, max_dist + bin / 2, bin)
-    d_all, v_all, n_contacts = [], [], 0
+def contact_distances(intervals, assays, a, b, length=10.0):
+    """Compósitos de `length` m (como domain_composites) de A o B y su distancia, a lo largo del sondaje, al
+    contacto A|B más cercano al que llegan sin cruzar otra unidad (− lado A, + lado B).
+    -> ([(sondaje, profundidad media, ley, distancia, unidad)], nº de contactos A|B)."""
+    out, n_contacts = [], 0
     for hid, ints in intervals.items():
         cs = [j for j in range(len(ints) - 1)  # contacto entre ints[j] e ints[j + 1]
               if {ints[j][2], ints[j + 1][2]} == {a, b} and abs(ints[j][1] - ints[j + 1][0]) < 1e-6]
@@ -69,9 +67,38 @@ def contact_analysis(intervals, assays, a, b, length=10.0, bin=10.0, max_dist=10
                     dist = abs(md - ints[j][1])
                     best = dist if best is None else min(best, dist)
             if best is not None:
-                d_all.append(-best if lith == a else best)
-                v_all.append(g if topcut is None else min(g, topcut))
-    d, val = np.asarray(d_all, float), np.asarray(v_all, float)
+                out.append((hid, md, g, -best if lith == a else best, lith))
+    return out, n_contacts
+
+
+def soft_boundary_composites(collars, surveys, intervals, assays, domain, soft, length=10.0):
+    """Borde blando: compósitos de cada unidad vecina de `soft` ({unidad: distancia m}) a no más de esa
+    distancia del contacto con `domain` (misma medida que contact_analysis). Distancia ≤ 0, la propia
+    unidad del dominio o sondajes fuera de collars no aportan. -> (xyz (N,3), valores, sondajes, {unidad: n})."""
+    xyz, vals, hids, counts = [], [], [], {}
+    for unit, dmax in soft.items():
+        counts[unit] = 0
+        if dmax <= 0 or unit == domain:
+            continue
+        for hid, md, g, d, lith in contact_distances(intervals, assays, domain, unit, length)[0]:
+            if lith == unit and d <= dmax and hid in collars:  # por unidad: un punto medio en el contacto (d = 0) es de la vecina
+                x, y, z, az, dip = collars[hid]
+                xyz.append(_point_at_depth(*hole_path(x, y, z, az, dip, surveys.get(hid, [])), md))
+                vals.append(g)
+                hids.append(hid)
+                counts[unit] += 1
+    return np.asarray(xyz, float).reshape(-1, 3), np.asarray(vals, float), np.asarray(hids), counts
+
+
+def contact_analysis(intervals, assays, a, b, length=10.0, bin=10.0, max_dist=100.0, topcut=None):
+    """Análisis de contacto A|B (borde duro o blando): ley media contra distancia, a lo largo del sondaje,
+    al contacto A|B más cercano; negativa del lado A, positiva del lado B. Cada compósito de `length` m
+    (como domain_composites, con top-cut opcional) de A o B usa solo contactos a los que llega sin cruzar
+    otra unidad. -> (centros de franja, ley media (NaN sin muestras), nº de muestras, nº de contactos A|B)."""
+    edges = np.arange(-max_dist, max_dist + bin / 2, bin)
+    rows, n_contacts = contact_distances(intervals, assays, a, b, length)
+    d = np.asarray([r[3] for r in rows], float)
+    val = np.asarray([r[2] if topcut is None else min(r[2], topcut) for r in rows], float)
     idx = np.digitize(d, edges) - 1
     ok = (idx >= 0) & (idx < len(edges) - 1) & (np.abs(d) <= max_dist)
     n = np.bincount(idx[ok], minlength=len(edges) - 1)
@@ -324,11 +351,11 @@ def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10
     centers = np.asarray(vox.cell_centers().points)
     mask = model.label_at(centers) == k
     grade = np.full(len(centers), np.nan)
-    if method == "kriging":
+    if method in ("kriging", "simple_kriging"):  # simple: media conocida = media de los compósitos del dominio
         kw = vario.kriging_kwargs() if vario is not None else {}
         s = search or {"min": 1, "max": 24, "radii": None}
-        grade[mask] = ordinary_kriging_3d(xyz, vals, centers[mask], n_neighbors=s["max"], min_samples=s["min"],
-                                          search_radii=s["radii"], **kw)
+        grade[mask] = (simple_kriging_3d if method == "simple_kriging" else ordinary_kriging_3d)(
+            xyz, vals, centers[mask], n_neighbors=s["max"], min_samples=s["min"], search_radii=s["radii"], **kw)
     elif method == "nearest":  # vecino más cercano (polígonos 3D): sin suavizado, referencia de sesgo
         from scipy.spatial import cKDTree
         grade[mask] = vals[cKDTree(xyz).query(centers[mask])[1]]
@@ -390,6 +417,22 @@ def classify(xyz, vals, hole_ids, centers, mask, vario, n=3, n_holes=None, k=3):
     
     out[mask] = np.where(meas_mask, 1, np.where(ind_mask, 2, 3))
     return out
+
+
+def indicator_kriging(xyz, vals, targets, cutoff, vario, search=None):
+    """Kriging de indicadores: P(ley ≥ cutoff) en `targets`. Indicador 1[ley ≥ cutoff] de los compósitos, su propio
+    variograma (ajustado con el modelo, la orientación y las razones de `vario`, el de la ley) y kriging ordinario con
+    la búsqueda `search` de domain_block_model; recortado a [0, 1] (los pesos negativos lo sacan del rango).
+    -> (M,) probabilidades (NaN donde la búsqueda no junta el mínimo de compósitos)."""
+    ind = (np.asarray(vals, float) >= cutoff).astype(float)
+    if ind.min() == ind.max():  # todos sobre o todos bajo el corte: sin varianza que ajustar
+        return np.full(len(targets), ind[0])
+    iv = Variogram(xyz, ind, model=vario.model_type, bearing=vario.bearing, plunge=vario.plunge, dip=vario.dip,
+                   aniso_ratios=vario.aniso_ratios)
+    s = search or {"min": 1, "max": 24, "radii": None}
+    p = ordinary_kriging_3d(xyz, ind, targets, n_neighbors=s["max"], min_samples=s["min"], search_radii=s["radii"],
+                            **iv.kriging_kwargs())
+    return np.clip(p, 0.0, 1.0)
 
 
 def sgs(xyz, vals, targets, vario, n_real=20, k_data=16, k_sim=8, seed=0):
@@ -633,6 +676,28 @@ def demo():
     c, m, n, nc = contact_analysis(aba, val, "A", "B", 5.0, 10.0, 50.0)
     assert nc == 2 and n[c > 0].tolist() == [4, 0, 0, 0, 0] and np.allclose(m[c > 0][0], 3.0), (c, n)  # B: 2,5 y 7,5 m
     assert n[c < 0].tolist() == [0, 4, 4, 4, 4] and np.allclose(m[c < 0][1:], 1.0), n  # A: 8 + 8 muestras a < 40 m
+
+    # borde blando: A 0-50 m, B 50-100 m; 20 m -> los compósitos de 5 m de B con punto medio entre 50 y 70 m
+    col, sur = {"H": (0.0, 0.0, 0.0, 0.0, -90.0)}, {"H": [(100.0, 0.0, -90.0)]}
+    ab = {"H": [(0.0, 50.0, "A"), (50.0, 100.0, "B")]}
+    sx, sv, sh, cnt = soft_boundary_composites(col, sur, ab, one, "A", {"B": 20.0}, 5.0)
+    assert np.allclose(sorted(sx[:, 2]), [52.5, 57.5, 62.5, 67.5]) and np.allclose(sv, 3.0) and cnt == {"B": 4}, sx
+    sx = soft_boundary_composites(col, sur, ab, one, "A", {"B": 20.0}, 20.0)[0]  # punto medio justo en el contacto
+    assert np.allclose(sorted(sx[:, 2]), [50.0, 70.0]), sx
+    acb = {"H": [(0.0, 40.0, "A"), (40.0, 60.0, "C"), (60.0, 100.0, "B")]}
+    for ints, soft in ((acb, {"B": 20.0}), (ab, {"B": 0.0}), (ab, {"C": 20.0}), (ab, {"A": 20.0})):
+        assert len(soft_boundary_composites(col, sur, ints, one, "A", soft, 5.0)[1]) == 0, (ints, soft)
+    # kriging de indicadores: mitad oeste (x < 200) sobre el corte 1, mitad este bajo el corte; grilla simétrica
+    # respecto de x = 200 -> P ≈ 1 lejos al oeste, ≈ 0 lejos al este, ≈ 0,5 en la frontera, siempre en [0, 1]
+    gx, gy, gz = np.meshgrid(np.arange(10.0, 400, 20), np.arange(20.0, 400, 40), np.arange(10.0, 100, 20), indexing="ij")
+    ix = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+    iv = np.where(ix[:, 0] < 200, 1.5, 0.3) + r2.normal(0, 0.1, len(ix))
+    gv = Variogram(ix, iv)  # el de la ley: el del indicador toma su modelo y orientación
+    pw, pe, pb = indicator_kriging(ix, iv, np.array([[30.0, 200, 50], [370.0, 200, 50], [200.0, 200, 50]]), 1.0, gv)
+    assert pw > 0.9 and pe < 0.1 and abs(pb - 0.5) < 0.1, (pw, pe, pb)
+    pr = indicator_kriging(ix, iv, np.column_stack([r2.uniform(-200, 600, (500, 2)), r2.uniform(-50, 150, 500)]), 1.0, gv)
+    assert np.isfinite(pr).all() and 0 <= pr.min() and pr.max() <= 1 and pr.min() < 0.1 and pr.max() > 0.9, pr
+    assert (indicator_kriging(ix, iv, ix[:3], 5.0, gv) == 0).all()  # corte sobre todas las leyes: P = 0 sin ajustar
 
     print(f"estimation: OK  {v}\n  validación cruzada RMSE: isótropo {rmse['iso']:.3f}, bien orientado "
           f"{rmse['bien']:.3f}, girado 90° {rmse['girado']:.3f}; búsqueda chica: {np.isnan(small).sum()} sin estimar")

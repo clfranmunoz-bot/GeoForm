@@ -74,9 +74,30 @@ def _cov_model(h, model_type, nugget, sill, range_):
     return c
 
 
+def _weights(C, c, simple=False):
+    """Pesos del kriging local: C covarianzas entre los m vecinos, c covarianzas vecino-target.
+    Ordinario: pesos que suman 1 (multiplicador de Lagrange mu). Simple: C w = c sin restricción, mu = 0.
+    -> (w, mu); varianza de kriging = C(0) - w·c - mu."""
+    from scipy.linalg import solve
+
+    if simple:
+        return solve(C, c), 0.0
+    m = len(c)
+    K = np.empty((m + 1, m + 1))
+    K[:m, :m] = C
+    K[:m, m] = 1.0
+    K[m, :m] = 1.0
+    K[m, m] = 0.0
+    b = np.empty(m + 1)
+    b[:m] = c
+    b[m] = 1.0
+    w = solve(K, b)
+    return w[:m], w[m]
+
+
 def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugget=None, sill=None, 
                         aniso=(1.0, 1.0, 1.0), model_type="spherical", 
-                        rotation_matrix=None, aniso_ratios=None, min_samples=1, search_radii=None):
+                        rotation_matrix=None, aniso_ratios=None, min_samples=1, search_radii=None, mean=None):
     """Kriging ordinario 3D local (vecindad móvil) con variograma configurable.
     
     Para cada target resuelve el sistema OK con sus k vecinos más cercanos.
@@ -87,8 +108,8 @@ def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugge
     rotation_matrix: matriz 3x3 de rotación (anisotropía 3D completa)
     aniso_ratios: (major, semi-major, minor) ratios de anisotropía
     search_radii: radios (mayor, semi-mayor, menor) del elipsoide de búsqueda, orientado con rotation_matrix
-    (None = sin límite); con menos de min_samples muestras dentro, el target queda NaN."""
-    from scipy.linalg import solve
+    (None = sin límite); con menos de min_samples muestras dentro, el target queda NaN.
+    mean: media conocida -> kriging simple (ver simple_kriging_3d); None = ordinario."""
     from scipy.spatial.distance import cdist
 
     # Transformar a espacio anisotrópico
@@ -97,10 +118,13 @@ def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugge
     values = np.asarray(values, float)
     targets = _transform_aniso(np.asarray(targets, float), rotation_matrix, aniso_ratios) / a
     n = len(xyz)
-    if n < 4:
+    simple = mean is not None  # el simple no necesita 4 datos ni varianza: la media y la meseta son conocidas
+    if n < 4 and not simple:
         return idw(xyz, values, targets)
     S = float(np.var(values)) if sill is None else float(sill)
-    if np.var(values) < 1e-12:  # campo constante: kriging degenera, devolver la media
+    if simple and S < 1e-12:  # meseta nula: covarianzas 0, pesos 0, estimado = media conocida
+        return np.full(len(targets), float(mean))
+    if not simple and np.var(values) < 1e-12:  # campo constante: kriging degenera, devolver la media
         return np.full(len(targets), values.mean())
     r = range_ if range_ is not None else 0.4 * float(np.ptp(xyz, axis=0).max())
     if r <= 0:
@@ -119,17 +143,16 @@ def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugge
         if m < max(min_samples, 1):
             out[i] = np.nan
             continue
-        K = np.empty((m + 1, m + 1))
-        K[:m, :m] = cov(cdist(xyz[idx], xyz[idx]))
-        K[:m, m] = 1.0
-        K[m, :m] = 1.0
-        K[m, m] = 0.0
-        b = np.empty(m + 1)
-        b[:m] = cov(dist)
-        b[m] = 1.0
-        w = solve(K, b)
-        out[i] = float(w[:m] @ values[idx])
+        w, _ = _weights(cov(cdist(xyz[idx], xyz[idx])), cov(dist), simple)
+        out[i] = float(w @ values[idx]) if not simple else mean + float(w @ (values[idx] - mean))
     return out
+
+
+def simple_kriging_3d(xyz, values, targets, mean=None, **kw):
+    """Kriging simple 3D local (media estacionaria conocida): z* = m + Σ w (z - m), sin restricción en los pesos.
+    mean None = media de los datos. Mismos parámetros, búsqueda, anisotropía y mínimos que ordinary_kriging_3d;
+    lejos de los datos (covarianza 0) tiende a la media, el ordinario a la media de los vecinos."""
+    return ordinary_kriging_3d(xyz, values, targets, mean=float(np.mean(values) if mean is None else mean), **kw)
 
 
 def ordinary_kriging_3d_variance(xyz, values, targets, range_=None, n_neighbors=16, nugget=None, sill=None, 
@@ -141,7 +164,6 @@ def ordinary_kriging_3d_variance(xyz, values, targets, range_=None, n_neighbors=
     La varianza de kriging = varianza del error de estimación = C(0) - w^T * C - lagrange.
     Para kriging ordinario: sigma2_K = S - w^T * c - mu, donde mu es el multiplicador de Lagrange.
     Soporta anisotropía 3D completa y modelos de variograma configurables."""
-    from scipy.linalg import solve
     from scipy.spatial.distance import cdist
 
     # Transformar a espacio anisotrópico
@@ -175,22 +197,11 @@ def ordinary_kriging_3d_variance(xyz, values, targets, range_=None, n_neighbors=
         if m < max(min_samples, 1):  # sin muestras suficientes en el elipsoide: sin estimar
             out[i] = var_out[i] = np.nan
             continue
-        K = np.empty((m + 1, m + 1))
-        K[:m, :m] = cov(cdist(xyz[idx], xyz[idx]))
-        K[:m, m] = 1.0
-        K[m, :m] = 1.0
-        K[m, m] = 0.0
-        b = np.empty(m + 1)
-        b[:m] = cov(dist)
-        b[m] = 1.0
-        w = solve(K, b)
-        est = float(w[:m] @ values[idx])
-        out[i] = est
-        # Kriging variance: sigma2_K = C(0) - w^T * c - mu
-        # where C(0) = S, c = cov(dist), mu = w[m] (Lagrange multiplier)
-        sigma2 = S - float(w[:m] @ cov(dist)) - w[m]
-        # Ensure non-negative (numerical issues)
-        var_out[i] = max(sigma2, 0.0)
+        c = cov(dist)
+        w, mu = _weights(cov(cdist(xyz[idx], xyz[idx])), c)
+        out[i] = float(w @ values[idx])
+        # varianza de kriging sigma2_K = C(0) - w·c - mu (mu: multiplicador de Lagrange); >= 0 por redondeo
+        var_out[i] = max(S - float(w @ c) - mu, 0.0)
     return out, var_out
 
 
@@ -229,7 +240,36 @@ def demo():
     _, v = ordinary_kriging_3d_variance(pts3, np.zeros(len(pts3)), np.array([[500.0, 500, 500]]), sill=1.0)
     assert v[0] > 0.5, v
 
-    print("kriging: OK (IDW constante + lineal + kriging ordinario 3D local + covarianzas)")
+    # kriging simple contra la fórmula a mano: esférico sin nugget, meseta S, alcance a, media conocida m
+    S, a, m = 2.0, 100.0, 0.5
+    C = lambda h: S * (1 - 1.5 * h / a + 0.5 * (h / a) ** 3) if h < a else 0.0  # noqa: E731
+    kw = dict(sill=S, nugget=0.0, range_=a)
+    # 1 dato z = 3: a 50 m w = C(50)/S = 0,3125 -> m + w (z - m); a 500 m (más allá del alcance) la media exacta
+    sk = simple_kriging_3d([[0.0, 0, 0]], [3.0], np.array([[50.0, 0, 0], [500.0, 0, 0]]), mean=m, **kw)
+    assert np.allclose(sk, [m + C(50) / S * (3 - m), m], atol=1e-12), sk
+    # 2 datos (x = 0 y 30, z = 3 y 1) vecinos de x = -20; los otros 2 quedan fuera de la vecindad (n_neighbors=2)
+    p4, z4 = np.array([[0.0, 0, 0], [30.0, 0, 0], [5000.0, 0, 0], [5000.0, 5000, 0]]), np.array([3.0, 1.0, 0.0, 2.0])
+    c1, c2, c12 = C(20), C(50), C(30)
+    w1, w2 = (S * c1 - c12 * c2) / (S ** 2 - c12 ** 2), (S * c2 - c12 * c1) / (S ** 2 - c12 ** 2)  # [S c12; c12 S] w = c
+    o1 = (1 + (c1 - c2) / (S - c12)) / 2  # ordinario: pesos que suman 1
+    t2 = np.array([[-20.0, 0, 0], [-500.0, 0, 0]])
+    sk = simple_kriging_3d(p4, z4, t2, mean=m, n_neighbors=2, **kw)
+    ok = ordinary_kriging_3d(p4, z4, t2, n_neighbors=2, **kw)
+    assert np.allclose(sk, [m + w1 * (3 - m) + w2 * (1 - m), m], atol=1e-12), sk
+    assert np.allclose(ok, [3 * o1 + (1 - o1), 2.0], atol=1e-12), ok  # lejos: el ordinario da la media local (3+1)/2
+    assert np.isclose(simple_kriging_3d(p4, z4, t2[1:], n_neighbors=2, **kw)[0], z4.mean())  # mean None = media de los datos
+    assert np.isclose(ordinary_kriging_3d(p4, z4, t2[1:], n_neighbors=1, **kw)[0], 3.0)  # 1 vecino: el ordinario copia el dato
+    # muchos datos cercanos (dentro del alcance): la media casi no pesa y simple ≈ ordinario
+    dense = rng.uniform(0, 60, (500, 3))
+    dv = np.sin(dense[:, 0] / 12) + dense[:, 1] / 40 + 0.5 * np.cos(dense[:, 2] / 9)
+    tg = rng.uniform(10, 50, (60, 3))
+    kw = dict(range_=150.0, nugget=0.0, sill=float(np.var(dv)), n_neighbors=24)
+    sk, ok = simple_kriging_3d(dense, dv, tg, **kw), ordinary_kriging_3d(dense, dv, tg, **kw)
+    assert np.abs(sk - ok).max() < 0.03 * dv.std(), np.abs(sk - ok).max() / dv.std()  # 0,016 en este caso
+    # exacto en los datos con nugget 0 (C(0) = meseta en la diagonal y en el vector del target)
+    assert np.allclose(simple_kriging_3d(pts3, vals3, pts3[:5], n_neighbors=12, nugget=0.0), vals3[:5], atol=1e-6)
+
+    print("kriging: OK (IDW constante + lineal + kriging ordinario 3D local + covarianzas + kriging simple)")
 
 
 if __name__ == "__main__":

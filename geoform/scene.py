@@ -10,7 +10,7 @@ from . import theme
 
 PALETTE = ["#d9b25f", "#8a63c9", "#3f8fc9", "#cf6b3a", "#d64545", "#3fa66a", "#1f9e94", "#d65a9a"]
 GRADE_CMAP = "turbo"
-DEFAULT_ON = ("solid:", "fault:", "holes:grade")  # capas visibles al abrir / render por defecto
+DEFAULT_ON = ("solid:", "fault:", "holes:grade", "plan:")  # capas visibles al abrir / render por defecto
 SOLID = dict(smooth_shading=True, split_sharp_edges=True, feature_angle=35, ambient=0.16, diffuse=0.88, specular=0.35, specular_power=28)
 _ZFLIP = np.diag([1.0, 1.0, -1.0, 1.0])
 LIGHT = True  # por defecto casi blanca; "Fondo" alterna al azul noche
@@ -22,7 +22,8 @@ def colors():
 
 def sbar(title):
     """Leyenda de color sobria, a la derecha, en la paleta del tema."""
-    return {"title": title + "\n", "vertical": True, "position_x": 0.91, "position_y": 0.22, "width": 0.028,
+    # tope en 0.64 (antes 0.78): el título no choca con los ejes de orientación en visores bajos
+    return {"title": title + "\n", "vertical": True, "position_x": 0.91, "position_y": 0.08, "width": 0.028,
             "height": 0.56, "n_labels": 6, "fmt": "%.2f", "color": colors()["text"], "font_family": "arial",
             "title_font_size": 15, "label_font_size": 12, "shadow": False, "bold": False}
 
@@ -81,6 +82,33 @@ def holes_mesh(project, mode="lith", radius=2.5):
     poly = pv.PolyData(np.asarray(pts, float), lines=np.asarray(lines))
     poly.cell_data["value"] = np.asarray(vals, float)
     return flip(poly).tube(radius=radius, n_sides=10, capping=False)
+
+
+def planned_mesh(project, hole, radius=2.5, dash=6.0, gap=3.0):
+    """Sondaje planificado en elevación: tubo en trazos de `dash` m coloreado por la unidad pronosticada
+    (índice en 'value'; aire y fuera del modelo NaN) y una esfera en el collar, para no confundirlo con los reales."""
+    import pyvista as pv
+
+    from .model import _point_at_depth
+    from .planning import prognosis
+
+    r = prognosis(project, hole)
+    mds, path = r["traza"]
+    pts, lines, vals = [], [], []
+    for f, t, u, _g in r["tramos"]:
+        s = f - f % (dash + gap)  # trazos fijos a lo largo del sondaje, cortados en los contactos
+        while s < t:
+            a, b = max(s, f), min(s + dash, t)
+            if b > a:
+                pts += [_point_at_depth(mds, path, a), _point_at_depth(mds, path, b)]
+                lines += [2, len(pts) - 2, len(pts) - 1]
+                vals.append(project.units.index(u) if u in project.units else np.nan)
+            s += dash + gap
+    poly = pv.PolyData(np.asarray(pts, float), lines=np.asarray(lines))
+    poly.cell_data["value"] = np.asarray(vals, float)
+    ball = pv.Sphere(radius=2.4 * radius, center=path[0] * [1, 1, -1])
+    ball.cell_data["value"] = np.full(ball.n_cells, np.nan)
+    return flip(poly).tube(radius=radius, n_sides=10, capping=False).merge(ball)
 
 
 def contact_points(project, unit):
@@ -157,6 +185,10 @@ def layers(project):
         for i, f in enumerate(project.cfg["faults"]):
             out.append((f"fault:{i}", "Sistema de fallas", f["name"], lambda i=i: dict(
                 mesh=flip(m.fault_mesh(i)), color="#f43f5e", opacity=0.55, smooth_shading=True)))
+        for i, h in enumerate(project.cfg["planned_holes"]):  # por índice: los nombres pueden repetirse
+            out.append((f"plan:{i}", "Sondajes planificados", h["name"], lambda h=h: dict(
+                mesh=planned_mesh(project, h), scalars="value", cmap=cmap_lith, clim=(-0.5, len(project.units) - 0.5),
+                nan_color=theme.SCENE_EDGE, show_scalar_bar=False)))
 
     if project.comp is not None:
         def comps():
@@ -198,6 +230,13 @@ def layers(project):
                             edge_color=theme.SCENE_EDGE, line_width=0.4,
                             scalar_bar_args=sbar(f"P({project.cfg['element']} ≥ {project.sims[0]:g})"))
             out.append(("blocks:prob", "Modelos de bloques", f"Probabilidad SGS ≥ {project.sims[0]:g}", prob))
+        for c, _p in project.indicator_probs():  # kriging de indicadores, una capa por corte
+            def ind(c=c):
+                b = project.blocks.threshold(0.5, scalars="domain")
+                return dict(mesh=flip(b), scalars=f"prob_{c:g}", cmap="magma", clim=(0, 1), show_edges=True,
+                            edge_color=theme.SCENE_EDGE, line_width=0.4,
+                            scalar_bar_args=sbar(f"P({project.cfg['element']} ≥ {c:g})"))
+            out.append((f"blocks:ind:{c:g}", "Modelos de bloques", f"Probabilidad {project.cfg['element']} ≥ {c:g}", ind))
         out.append(("blocks", "Modelos de bloques", f"Kriging {project.cfg['element']} en {project.cfg['domain']}", blocks))
     return out
 
@@ -255,20 +294,40 @@ def set_view(plotter, project, azimuth=225.0, elevation=30.0, zoom=1.0):
     plotter.camera.up = (0, 0, 1)
 
 
+def _nice(lo, hi, target=5):
+    """Límites y nº de marcas en valores redondos (paso 1, 2 o 5 × 10^k) que cubren [lo, hi]."""
+    raw = max(hi - lo, 1e-9) / target
+    mag = 10 ** np.floor(np.log10(raw))
+    step = mag * min((1, 2, 5, 10), key=lambda m: abs(m * mag - raw))
+    lo, hi = np.floor(lo / step) * step, np.ceil(hi / step) * step
+    return lo, hi, int(round((hi - lo) / step)) + 1
+
+
 def decorate(plotter, project, zscale=1.0):
     import pyvista as pv
+    from vtkmodules.vtkCommonCore import vtkStringArray
 
     c = colors()
     plotter.set_background(c["bg"][0], top=c["bg"][1])
-    b = list(plotter.bounds)
-    b[4], b[5] = b[4] / zscale, b[5] / zscale  # etiquetas en cotas reales con exageración vertical
-    grid = plotter.show_grid(xtitle="East (X)", ytitle="North (Y)", ztitle="Elev (Z)", color=c["grid"],
-                             font_family="arial", font_size=10, fmt="%.0f", n_xlabels=5, n_ylabels=5, n_zlabels=4,
-                             axes_ranges=b)
+    b = plotter.bounds
+    (x0, x1, nx), (y0, y1, ny) = _nice(b[0], b[1]), _nice(b[2], b[3])
+    z0, z1, nz = _nice(b[4] / zscale, b[5] / zscale, 4)  # cotas reales con exageración vertical
+    # caja en coordenadas redondas, grilla fina solo en las caras de atrás y rótulos 2D (nítidos, sin rotar)
+    grid = plotter.show_bounds(bounds=[x0, x1, y0, y1, z0 * zscale, z1 * zscale], axes_ranges=[x0, x1, y0, y1, z0, z1],
+                               xtitle="", ytitle="", ztitle="", color=c["grid"],  # la unidad va en cada rótulo
+                               location="outer", grid="back", ticks="outside", minor_ticks=False,
+                               use_3d_text=False, bold=False, font_family="arial", font_size=12, fmt="%.0f",
+                               n_xlabels=nx, n_ylabels=ny, n_zlabels=nz)
     rgb = pv.Color(c["text"]).float_rgb  # rótulos en color de texto: el gris de la grilla no se lee sobre blanco
     for i in range(3):
         grid.GetTitleTextProperty(i).SetColor(rgb)
         grid.GetLabelTextProperty(i).SetColor(rgb)
+    for i, (lo, hi, n, suf) in enumerate(((x0, x1, nx, " E"), (y0, y1, ny, " N"), (z0, z1, nz, " m"))):
+        labels = vtkStringArray()
+        for v in np.linspace(lo, hi, n):
+            labels.InsertNextValue(f"{v:.0f}{suf}")
+        grid.SetAxisLabels(i, labels)
+    grid.SetUse2DMode(True)  # rótulos horizontales en pantalla (en 3D salen girados e ilegibles)
     plotter.add_axes(color=c["text"], line_width=2)
     plotter.enable_anti_aliasing("fxaa")  # ssaa renderiza 4x: muy lento al rotar
 

@@ -59,6 +59,14 @@ class StatsView(QtWidgets.QWidget):
         for lab, w in (("A", self.ca), ("B", self.cb)):
             bar2.addWidget(QtWidgets.QLabel(lab))
             bar2.addWidget(w)
+        self.soft = QtWidgets.QDoubleSpinBox(minimum=0, maximum=1000, decimals=0, singleStep=5, suffix=" m",
+                                             specialValueText="0 (duro)")
+        self.soft_apply = QtWidgets.QPushButton("Aplicar", objectName="Primary")
+        self.soft_apply.setToolTip("Guarda el borde blando hacia B y re-estima (sin rehacer el modelo geológico)")
+        self.soft_apply.clicked.connect(self._apply_soft)
+        bar2.addWidget(QtWidgets.QLabel("Borde blando (m)"))
+        bar2.addWidget(self.soft)
+        bar2.addWidget(self.soft_apply)
         bar2.addStretch(1)
         v.addLayout(bar2)
         self.fig, self.canvas = self.win._figure(12, 7)
@@ -139,6 +147,14 @@ class StatsView(QtWidgets.QWidget):
     def _contact(self, p, ax, el):
         self._units(p)
         a, b = self.ca.currentText(), self.cb.currentText()
+        is_dom = a == p.cfg["domain"]  # el borde blando solo aplica al dominio de estimación
+        soft = p.cfg["soft_boundary"].get(b, 0.0) if is_dom else 0.0
+        self.soft.setValue(soft)
+        for w in (self.soft, self.soft_apply):
+            w.setEnabled(is_dom)
+        self.soft.setToolTip(f"Compósitos de {b} a menos de esta distancia del contacto entran a estimar {a} "
+                             "(no al variograma); 0 = borde duro" if is_dom else
+                             f"Solo para el dominio de estimación ({p.cfg['domain']}): elige A = {p.cfg['domain']}")
         _b, c, m, n, nc = p.contact_analysis(a, b)
         if not nc or not n.sum():
             ax.axis("off")
@@ -150,6 +166,9 @@ class StatsView(QtWidgets.QWidget):
         nb = ax.twinx()  # barras atrás, leyes adelante
         nb.bar(c, n, width=w * 0.8, color=theme.TEXT3, alpha=0.35, label="nº de muestras")
         nb.set_ylabel("nº de muestras")
+        if soft > 0:  # franja de B que entra a estimar el dominio
+            nb.axvspan(0, min(soft, c[-1] + w / 2), color=theme.SERIES[2], alpha=0.12, lw=0,
+                       label=f"Borde blando {soft:g} m")
         ax.set_zorder(nb.get_zorder() + 1)
         ax.patch.set_visible(False)
         means = []
@@ -157,12 +176,22 @@ class StatsView(QtWidgets.QWidget):
             ax.plot(c[side], m[side], "o-", color=col, ms=4, label=f"Ley media {lab}")
             means.append(np.nansum((m * n)[side]) / max(n[side].sum(), 1))
         ax.axvline(0, color=theme.TEXT2, lw=1.2, ls="--")
-        ax.set_title(f"Contacto {a} | {b} · {nc} contactos · media {a} {means[0]:.3f} · media {b} {means[1]:.3f}",
-                     loc="left")
+        ax.set_title(f"Contacto {a} | {b} · {nc} contactos · media {a} {means[0]:.3f} · media {b} {means[1]:.3f}"
+                     + (f" · borde blando {soft:g} m" if soft > 0 else ""), loc="left")
         ax.set_xlabel(f"Distancia al contacto a lo largo del sondaje (m) · − lado {a} · + lado {b}")
         ax.set_ylabel(el)
         ax.set_ylim(bottom=0)
         ax.legend(loc="upper right", fontsize=7)
+
+    def _apply_soft(self):
+        """Guarda el borde blando hacia B (0 = duro: quita la entrada) y re-estima."""
+        p, b = self.win.project, self.cb.currentText()
+        sb = {k: d for k, d in p.cfg["soft_boundary"].items() if k != b}  # dict nuevo: DEFAULTS no se toca
+        if self.soft.value() > 0:
+            sb[b] = self.soft.value()
+        p.cfg["soft_boundary"] = sb
+        self.win.log(f"Borde blando {p.cfg['domain']} | {b}: {self.soft.value():g} m")
+        self.win.rebuild(estimate_only=True)
 
     def _apply(self):
         p = self.win.project
