@@ -107,6 +107,9 @@ Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cá
 ## Bitácora automática
 Cada push a `main` agrega aquí una línea (GitHub Action `.github/workflows/nota.yml`), lo haga quien lo haga. Los pendientes y la bitácora de arriba los actualiza a mano quien cambie el proyecto (ver `AGENTS.md`).
 <!-- commits -->
+- 2026-12-05 · clfranmunoz-bot · `a7cefb3` Merge pull request #3 from clfranmunoz-bot/estilo/tema-claro
+- 2026-12-05 · clmun · `1bf11fe` Botones de vista solo con icono para que «Recalcular» quepa en la banda
+- 2026-12-05 · clmun · `1ad221a` Tema claro: paleta nueva, banda superior oscura y escena 3D clara
 - 2026-12-05 · clfranmunoz-bot · `90ba638` Merge pull request #2 from clfranmunoz-bot/craft/flujo-leapfrog
 - 2026-12-05 · clmun · `25224e5` Fallas curvas definidas por puntos
 - 2026-12-05 · clmun · `e787f1b` Análisis de contacto: ley contra distancia al contacto entre dos unidades
