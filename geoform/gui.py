@@ -1460,6 +1460,17 @@ class ParametersDialog(QtWidgets.QDialog):
         self.drift.setCurrentText(project.cfg["drift"])
         self.drift.setToolTip("Tendencia del RBF: lineal (estándar) o cuadrática (contactos curvos lejos de los datos)")
         f.addRow("Drift", self.drift)
+        self.interp = QtWidgets.QComboBox()
+        self.interp.addItem("placa delgada", "thin_plate")
+        self.interp.addItem("esferoidal (alcance finito)", "spheroidal")
+        self.interp.setCurrentIndex(max(0, self.interp.findData(project.cfg["interpolant"])))
+        self.interp.setToolTip("Placa delgada: cada dato influye sin límite. Esferoidal: covarianza esférica, "
+                               "un dato no influye más allá del alcance (lejos de los datos manda la tendencia)")
+        f.addRow("Interpolante", self.interp)
+        self.interp_range = QtWidgets.QDoubleSpinBox(minimum=0, maximum=100000, decimals=0,
+                                                     value=project.cfg["interpolant_range"], suffix=" m")
+        self.interp_range.setToolTip("Alcance del interpolante esferoidal; 0 = automático (mitad de la diagonal de los datos)")
+        f.addRow("Alcance (m)", self.interp_range)
         an = project.cfg["anisotropy"]
         self.bearing = QtWidgets.QDoubleSpinBox(minimum=0, maximum=360, decimals=0, value=an["bearing"], suffix="°")
         f.addRow("Rumbo eje mayor", self.bearing)
@@ -1597,6 +1608,7 @@ class ParametersDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "GeoForm", f"Cortes de indicador no válidos: «{t}». "
                                                            "Escribe p. ej. «0.5; 1» o «0,5; 1».")
         c["drift"] = self.drift.currentText()
+        c["interpolant"], c["interpolant_range"] = self.interp.currentData(), self.interp_range.value()
         r = [float(x) for x in self.ratios.text().replace(";", ",").split(",") if x.strip()]
         c["anisotropy"] = {"bearing": self.bearing.value(), "plunge": self.plunge.value(),
                            "ratios": r if len(r) == 3 and min(r) > 0 else [1.0, 1.0, 1.0]}
