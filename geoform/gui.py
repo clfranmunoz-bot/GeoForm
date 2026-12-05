@@ -1124,6 +1124,95 @@ class ValidationDialog(QtWidgets.QDialog):
         v.addWidget(bb)
 
 
+def parse_points(text):
+    """Filas «x, y, elev» pegadas (tabulador, punto y coma o coma; con ; o tabulador vale la coma decimal).
+    Las filas que no son tres números (p. ej. encabezados) se saltan. -> [[x, y, elev], ...]"""
+    out = []
+    for line in text.splitlines():
+        sep = "\t" if "\t" in line else ";" if ";" in line else ","
+        parts = [v.strip().replace(",", ".") if sep != "," else v.strip() for v in line.split(sep)]
+        try:
+            out.append([float(v) for v in parts[:3]] if len(parts) >= 3 else None)
+        except ValueError:
+            continue
+        if out[-1] is None:
+            out.pop()
+    return out
+
+
+class FaultPointsDialog(QtWidgets.QDialog):
+    """Puntos (X, Y, Elev) por donde pasa una falla: ≥ 3 la vuelven superficie curva (geomodel.fault_field)."""
+
+    def __init__(self, points, name, parent):
+        super().__init__(parent)
+        self.setWindowTitle(f"Puntos de la falla · {name}")
+        self.resize(460, 420)
+        v = QtWidgets.QVBoxLayout(self)
+        v.addWidget(QtWidgets.QLabel("Con 3 o más puntos la falla sigue una superficie curva por ellos; sin puntos "
+                                     "es el plano de la tabla. El manteo de la tabla indica el bloque colgante.",
+                                     objectName="Muted", wordWrap=True))
+        self.t = QtWidgets.QTableWidget(0, 3)
+        self.t.setHorizontalHeaderLabels(["X", "Y", "Elev"])
+        self.t.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self._add(points)
+        v.addWidget(self.t, 1)
+        row = QtWidgets.QHBoxLayout()
+        for text, fn in (("+ Fila", lambda: self._add([["", "", ""]])),
+                         ("− Fila", lambda: self.t.removeRow(self.t.currentRow())),
+                         ("Pegar", lambda: self._add(parse_points(QtWidgets.QApplication.clipboard().text()))),
+                         ("Desde CSV…", self._csv)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        row.addStretch()
+        v.addLayout(row)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+
+    def _add(self, rows):
+        for p in rows:
+            r = self.t.rowCount()
+            self.t.insertRow(r)
+            for j, val in enumerate(p):
+                self.t.setItem(r, j, QtWidgets.QTableWidgetItem(f"{val:.2f}" if isinstance(val, float) else str(val)))
+
+    def _csv(self):
+        from .importers.csv_importer import ImportError_, columns, read_csv
+
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Puntos de falla", "", "CSV (*.csv *.txt)")
+        if not path:
+            return
+        try:
+            headers, rows = read_csv(path)
+        except (OSError, ImportError_) as e:
+            QtWidgets.QMessageBox.warning(self, "GeoForm", f"No se pudo leer el archivo: {e}")
+            return
+        cols = columns(headers, "collars")  # alias de X/ESTE, Y/NORTE, ELEV/COTA/Z
+        idx = [cols[k] for k in ("x", "y", "z")] if all(k in cols for k in ("x", "y", "z")) else [0, 1, 2]
+        self._add(parse_points("\n".join(";".join(r[i] for i in idx) for r in rows if len(r) > max(idx))))
+
+    def points(self):
+        out = []
+        for r in range(self.t.rowCount()):
+            vals = [(self.t.item(r, j).text() if self.t.item(r, j) else "").strip().replace(",", ".") for j in range(3)]
+            if any(vals):
+                out.append([float(x) for x in vals])  # _ok ya validó
+        return out
+
+    def _ok(self):
+        try:
+            pts = self.points()
+        except ValueError:
+            QtWidgets.QMessageBox.warning(self, "GeoForm", "Hay celdas que no son números (X, Y y Elev).")
+            return
+        if 0 < len(pts) < 3:
+            QtWidgets.QMessageBox.warning(self, "GeoForm", "Se necesitan al menos 3 puntos (o ninguno para el plano).")
+            return
+        self.accept()
+
+
 class ParametersDialog(QtWidgets.QDialog):
     """Orden estratigráfico, intrusivos, fallas, dominio de estimación y grillas."""
 
@@ -1186,8 +1275,12 @@ class ParametersDialog(QtWidgets.QDialog):
         add.clicked.connect(lambda: self._add_fault(None))
         rm = QtWidgets.QPushButton("− Falla")
         rm.clicked.connect(lambda: self.faults.removeRow(self.faults.currentRow()))
+        pts = QtWidgets.QPushButton("Puntos…")
+        pts.setToolTip("Puntos por donde pasa la falla (≥ 3): superficie curva; sin puntos = plano")
+        pts.clicked.connect(self._fault_points)
         bf.addWidget(add)
         bf.addWidget(rm)
+        bf.addWidget(pts)
         bf.addStretch()
         f.addRow(QtWidgets.QLabel("FALLAS · plano por punto + orientación", objectName="SectionTitle"))
         f.addRow(self.faults)
@@ -1287,6 +1380,17 @@ class ParametersDialog(QtWidgets.QDialog):
         self.faults.insertRow(r)
         for j, v in enumerate([fl["name"], *fl["point"], fl["dip_direction"], fl["dip"]]):
             self.faults.setItem(r, j, QtWidgets.QTableWidgetItem(f"{v:.1f}" if j else str(v)))
+        self.faults.item(r, 0).setData(QtCore.Qt.UserRole, fl.get("points") or [])  # viaja con la fila
+
+    def _fault_points(self):
+        r = self.faults.currentRow()
+        if r < 0:
+            QtWidgets.QMessageBox.information(self, "GeoForm", "Elige primero una falla en la tabla.")
+            return
+        it = self.faults.item(r, 0)
+        d = FaultPointsDialog(it.data(QtCore.Qt.UserRole) or [], it.text(), self)
+        if d.exec():
+            it.setData(QtCore.Qt.UserRole, d.points())
 
     def apply(self):
         c = self.p.cfg
@@ -1313,6 +1417,8 @@ class ParametersDialog(QtWidgets.QDialog):
             v = [self.faults.item(r, j).text() for j in range(6)]
             c["faults"].append({"name": v[0], "point": [float(x) for x in v[1:4]],
                                 "dip_direction": float(v[4]), "dip": float(v[5])})
+            if self.faults.item(r, 0).data(QtCore.Qt.UserRole):  # sin puntos no se escribe la clave
+                c["faults"][-1]["points"] = self.faults.item(r, 0).data(QtCore.Qt.UserRole)
         c["domain"] = None if self.domain.currentIndex() == 0 else regroup(self.domain.currentText())[0]
         c["element"] = self.element.text()
         c["cell"], c["composite"] = self.cell.value(), self.comp.value()

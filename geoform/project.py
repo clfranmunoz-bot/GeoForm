@@ -382,6 +382,12 @@ def demo():
         o = Project.open(fh.name)
         o.log = lambda *_: None
         assert o.cfg["contacts"] == {} and o.cfg["lith_groups"] == {} and o.load().units == p.units, o.units
+        assert all("points" not in f for f in o.cfg["faults"])  # fallas planas: sin la clave nueva
+        # falla por puntos: guardar y abrir los conserva tal cual
+        pts = [[1300.0, 2250.0, 450.0], [1360.0, 2300.0, 380.0], [1320.0, 2330.0, 300.0], [1280.0, 2260.0, 330.0]]
+        o.cfg["faults"] = [{**o.cfg["faults"][0], "points": pts}]
+        r = Project.open(o.save(os.path.join(tmp, "curva.geoform")))
+        assert r.cfg["faults"][0]["points"] == pts, r.cfg["faults"]
     print("project: OK\n" + p.report())
 
 
