@@ -32,6 +32,55 @@ def domain_composites(collars, surveys, intervals, assays, domain=None, length=1
     return np.asarray(xyz, float).reshape(-1, 3), np.asarray(vals, float), np.asarray(hids)
 
 
+def adjacent_units(intervals, unit):
+    """{unidad: nº de contactos} de las unidades que tocan a `unit` en los sondajes (intervalos contiguos)."""
+    from collections import Counter
+
+    n = Counter()
+    for ints in intervals.values():
+        for (_f0, t0, l0), (f1, _t1, l1) in zip(ints, ints[1:]):
+            if abs(t0 - f1) < 1e-6 and l0 != l1 and unit in (l0, l1):
+                n[l1 if l0 == unit else l0] += 1
+    return n
+
+
+def contact_analysis(intervals, assays, a, b, length=10.0, bin=10.0, max_dist=100.0, topcut=None):
+    """Análisis de contacto A|B (borde duro o blando): ley media contra distancia, a lo largo del sondaje,
+    al contacto A|B más cercano; negativa del lado A, positiva del lado B. Cada compósito de `length` m
+    (como domain_composites, con top-cut opcional) de A o B usa solo contactos a los que llega sin cruzar
+    otra unidad. -> (centros de franja, ley media (NaN sin muestras), nº de muestras, nº de contactos A|B)."""
+    edges = np.arange(-max_dist, max_dist + bin / 2, bin)
+    d_all, v_all, n_contacts = [], [], 0
+    for hid, ints in intervals.items():
+        cs = [j for j in range(len(ints) - 1)  # contacto entre ints[j] e ints[j + 1]
+              if {ints[j][2], ints[j + 1][2]} == {a, b} and abs(ints[j][1] - ints[j + 1][0]) < 1e-6]
+        n_contacts += len(cs)
+        if not cs or not assays.get(hid):
+            continue
+        f, t, v = composite(*zip(*assays[hid]), length)
+        for md, g in zip((f + t) / 2, v):
+            k = next((i for i, (i0, i1, _l) in enumerate(ints) if i0 <= md < i1), None)
+            if k is None or np.isnan(g) or ints[k][2] not in (a, b):
+                continue
+            lith, best = ints[k][2], None
+            for j in cs:  # arriba: ints[k..j] de la misma unidad; abajo: ints[j+1..k]
+                run = ints[k:j + 1] if k <= j else ints[j + 1:k + 1]
+                if all(l == lith for *_, l in run):
+                    dist = abs(md - ints[j][1])
+                    best = dist if best is None else min(best, dist)
+            if best is not None:
+                d_all.append(-best if lith == a else best)
+                v_all.append(g if topcut is None else min(g, topcut))
+    d, val = np.asarray(d_all, float), np.asarray(v_all, float)
+    idx = np.digitize(d, edges) - 1
+    ok = (idx >= 0) & (idx < len(edges) - 1) & (np.abs(d) <= max_dist)
+    n = np.bincount(idx[ok], minlength=len(edges) - 1)
+    s = np.bincount(idx[ok], val[ok], len(edges) - 1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.where(n > 0, s / n, np.nan)
+    return (edges[:-1] + edges[1:]) / 2, mean, n, n_contacts
+
+
 def experimental_variogram(xyz, vals, lag, n_lags=12, direction=None, tol=22.5):
     """Semivariograma experimental. direction=None omni | 'horizontal' | 'vertical' | vector 3D (eje, p. ej.
     una fila de Variogram.rotation_matrix): pares a menos de `tol` grados de esa dirección.
@@ -567,6 +616,23 @@ def demo():
         raise AssertionError("nugget > meseta debe fallar")
     except ValueError:
         pass
+
+    # análisis de contacto. (a) A 0-50 m ley 1, B 50-100 m ley 3; compósitos de 5 m, franjas de 10 m
+    one = {"H": [(float(i), i + 1.0, 1.0 if i < 50 else 3.0) for i in range(100)]}
+    c, m, n, nc = contact_analysis({"H": [(0.0, 50.0, "A"), (50.0, 100.0, "B")]}, one, "A", "B", 5.0, 10.0, 50.0)
+    assert nc == 1 and np.allclose(c, np.arange(-45, 50, 10)) and n.tolist() == [2] * 10, (c, n)
+    assert np.allclose(m[c < 0], 1.0) and np.allclose(m[c > 0], 3.0), m
+    assert adjacent_units({"H": [(0.0, 50.0, "A"), (50.0, 100.0, "B")]}, "A") == {"B": 1}
+    # (b) C entre A y B: no hay contacto A|B, resultado vacío
+    _, m, n, nc = contact_analysis({"H": [(0.0, 40.0, "A"), (40.0, 60.0, "C"), (60.0, 100.0, "B")]}, one, "A", "B",
+                                   5.0, 10.0, 50.0)
+    assert nc == 0 and n.sum() == 0 and np.isnan(m).all(), (nc, n)
+    # (c) A-B-A con contactos a 40 y 60 m: cada muestra usa el más cercano (B 40-60 queda a ≤ 10 m de alguno)
+    aba = {"H": [(0.0, 40.0, "A"), (40.0, 60.0, "B"), (60.0, 100.0, "A")]}
+    val = {"H": [(float(i), i + 1.0, 3.0 if 40 <= i < 60 else 1.0) for i in range(100)]}
+    c, m, n, nc = contact_analysis(aba, val, "A", "B", 5.0, 10.0, 50.0)
+    assert nc == 2 and n[c > 0].tolist() == [4, 0, 0, 0, 0] and np.allclose(m[c > 0][0], 3.0), (c, n)  # B: 2,5 y 7,5 m
+    assert n[c < 0].tolist() == [0, 4, 4, 4, 4] and np.allclose(m[c < 0][1:], 1.0), n  # A: 8 + 8 muestras a < 40 m
 
     print(f"estimation: OK  {v}\n  validación cruzada RMSE: isótropo {rmse['iso']:.3f}, bien orientado "
           f"{rmse['bien']:.3f}, girado 90° {rmse['girado']:.3f}; búsqueda chica: {np.isnan(small).sum()} sin estimar")

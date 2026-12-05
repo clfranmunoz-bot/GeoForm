@@ -49,6 +49,18 @@ class StatsView(QtWidgets.QWidget):
         bar.addWidget(self.topcut)
         bar.addWidget(apply)
         v.addLayout(bar)
+        bar2 = QtWidgets.QHBoxLayout()  # análisis de contacto: ley contra distancia al contacto A|B
+        self.ca, self.cb = QtWidgets.QComboBox(), QtWidgets.QComboBox()
+        self.ca.setToolTip("Unidad A (lado negativo); por defecto el dominio de estimación")
+        self.cb.setToolTip("Unidad B (lado positivo); por defecto la que más contactos tiene con A")
+        self.ca.currentIndexChanged.connect(lambda _: self._pick_b() or self.refresh())
+        self.cb.currentIndexChanged.connect(lambda _: self.refresh())
+        bar2.addWidget(QtWidgets.QLabel("Análisis de contacto (¿borde duro o blando?)", objectName="Muted"))
+        for lab, w in (("A", self.ca), ("B", self.cb)):
+            bar2.addWidget(QtWidgets.QLabel(lab))
+            bar2.addWidget(w)
+        bar2.addStretch(1)
+        v.addLayout(bar2)
         self.fig, self.canvas = self.win._figure(12, 7)
         v.addWidget(self.canvas, 1)
 
@@ -64,7 +76,7 @@ class StatsView(QtWidgets.QWidget):
         el = f"{p.cfg['element']} ({p.cfg['unit']})"
         self.topcut.setValue(p.cfg["topcut"] or 0)
         self.info.setText("   ·   ".join(f"{k} {v:,.3f}" if isinstance(v, float) else f"{k} {v}" for k, v in s.items()))
-        gs = self.fig.add_gridspec(2, 3, height_ratios=[1.1, 1])
+        gs = self.fig.add_gridspec(3, 3, height_ratios=[1.1, 1, 1])
         ax = self.fig.add_subplot(gs[0, 0])
         if p.xval is not None:
             real, est, m = p.xval
@@ -98,7 +110,59 @@ class StatsView(QtWidgets.QWidget):
                 if i == 0:
                     a.set_ylabel(el)
                     a.legend(fontsize=7)
+        self._contact(p, self.fig.add_subplot(gs[2, :]), el)
         self.canvas.draw_idle()
+
+    def _units(self, p):
+        """Llena los desplegables A/B si cambiaron las unidades (A = dominio, B = su vecino más frecuente)."""
+        if [self.ca.itemText(i) for i in range(self.ca.count())] == p.units:
+            return
+        self.ca.blockSignals(True)
+        self.ca.clear()
+        self.ca.addItems(p.units)
+        self.ca.setCurrentText(p.cfg["domain"] if p.cfg["domain"] in p.units else p.units[0])
+        self.ca.blockSignals(False)
+        self._pick_b()
+
+    def _pick_b(self):
+        from .estimation import adjacent_units
+
+        p = self.win.project
+        near = adjacent_units(p.intervals, self.ca.currentText()).most_common(1)
+        self.cb.blockSignals(True)
+        self.cb.clear()
+        self.cb.addItems([u for u in p.units if u != self.ca.currentText()])
+        if near:
+            self.cb.setCurrentText(near[0][0])
+        self.cb.blockSignals(False)
+
+    def _contact(self, p, ax, el):
+        self._units(p)
+        a, b = self.ca.currentText(), self.cb.currentText()
+        _b, c, m, n, nc = p.contact_analysis(a, b)
+        if not nc or not n.sum():
+            ax.axis("off")
+            ax.text(0.5, 0.5, f"No hay contactos entre {a} y {b} en los sondajes." if not nc else
+                    f"{nc} contactos entre {a} y {b}, pero sin muestras de ley a menos de {abs(c[0]) + (c[1] - c[0]) / 2:g} m.",
+                    ha="center", va="center", transform=ax.transAxes, color=theme.TEXT2)
+            return
+        w = c[1] - c[0]
+        nb = ax.twinx()  # barras atrás, leyes adelante
+        nb.bar(c, n, width=w * 0.8, color=theme.TEXT3, alpha=0.35, label="nº de muestras")
+        nb.set_ylabel("nº de muestras")
+        ax.set_zorder(nb.get_zorder() + 1)
+        ax.patch.set_visible(False)
+        means = []
+        for side, lab, col in ((c < 0, a, theme.SERIES[0]), (c > 0, b, theme.SERIES[2])):
+            ax.plot(c[side], m[side], "o-", color=col, ms=4, label=f"Ley media {lab}")
+            means.append(np.nansum((m * n)[side]) / max(n[side].sum(), 1))
+        ax.axvline(0, color=theme.TEXT2, lw=1.2, ls="--")
+        ax.set_title(f"Contacto {a} | {b} · {nc} contactos · media {a} {means[0]:.3f} · media {b} {means[1]:.3f}",
+                     loc="left")
+        ax.set_xlabel(f"Distancia al contacto a lo largo del sondaje (m) · − lado {a} · + lado {b}")
+        ax.set_ylabel(el)
+        ax.set_ylim(bottom=0)
+        ax.legend(loc="upper right", fontsize=7)
 
     def _apply(self):
         p = self.win.project

@@ -201,6 +201,18 @@ class Project:
         out = [(u, v, v * self.density(u)) for u, v in self.model.volumes().items()]
         return out + [(n, self.model.custom_volume(n), self.model.custom_volume(n) * self.density(n)) for n in self.model.custom]
 
+    def contact_analysis(self, a, b=None):
+        """Ley contra distancia al contacto a|b (estimation.contact_analysis) con los intervalos ya agrupados,
+        el largo de compósito y el top-cut de la estimación; franjas de un compósito hasta 10 compósitos.
+        b None = la unidad con más contactos con `a`. -> (b, centros, ley media, nº muestras, nº contactos)."""
+        from .estimation import adjacent_units, contact_analysis
+
+        if b is None:
+            near = adjacent_units(self.intervals, a).most_common(1)
+            b = near[0][0] if near else None
+        L = self.cfg["composite"]
+        return (b, *contact_analysis(self.intervals, self.assays or {}, a, b, L, L, 10 * L, self.cfg["topcut"]))
+
     def grade_tonnage(self):
         """Curva ley-tonelaje; con smu != [1,1,1] sobre bloques SMU diluidos (re-bloqueo)."""
         from .estimation import grade_tonnage, regularize
@@ -302,6 +314,10 @@ def demo():
               "Basamento": 63448312.5, "Porfido": 15103125.0, "Veta": 303649.6412912625}
     vm = p.model.volumes()
     assert list(vm) == list(before) and np.allclose(list(vm.values()), list(before.values()), rtol=1e-9), vm
+    # análisis de contacto dominio | vecino con más contactos: muestras a ambos lados, pórfido más rico
+    b, c, m, n, nc = p.contact_analysis(p.cfg["domain"])
+    assert b == "Volcanico" and nc > 0 and n[c < 0].sum() > 0 and n[c > 0].sum() > 0, (b, nc, n)
+    assert np.nanmean(m[c < 0]) > 2 * np.nanmean(m[c > 0]), m  # borde duro en el demo
     # agrupar dos litologías: desaparecen, aparece el grupo (~ suma de volúmenes) y los intervalos contiguos se funden
     q = demo_project()
     q.cfg.update(cell=15.0, lith_groups={"Volcanico": "Secuencia", "Sedimentario": "Secuencia"})
