@@ -435,6 +435,29 @@ def indicator_kriging(xyz, vals, targets, cutoff, vario, search=None):
     return np.clip(p, 0.0, 1.0)
 
 
+def order_relations(probs):
+    """Corrección de relaciones de orden (Deutsch & Journel, GSLIB: promedio de la corrección hacia arriba y hacia
+    abajo) para probabilidades de EXCEDENCIA. probs (N, K) = P(ley ≥ c_k) con cortes c_1 < … < c_K por columna;
+    cada fila queda en [0, 1] y no creciente. Pasada hacia arriba: mínimo acumulado desde el corte más bajo; hacia
+    abajo: máximo acumulado desde el más alto; resultado = promedio. Los NaN se conservan y no cortan la pasada."""
+    p = np.clip(np.asarray(probs, float), 0.0, 1.0)
+    up = np.fmin.accumulate(p, axis=1)  # fmin/fmax saltan los NaN
+    down = np.fmax.accumulate(p[:, ::-1], axis=1)[:, ::-1]
+    return np.where(np.isnan(p), np.nan, (up + down) / 2)
+
+
+def parse_cutoffs(text):
+    """Texto del campo «Cortes de indicador» -> lista ordenada y sin duplicados. Separan «;», espacios y una coma
+    seguida de espacio (formato antiguo «0.5, 1»); una coma sin espacio es decimal («0,5» = 0.5). ValueError si un
+    trozo no es un número finito."""
+    import re
+
+    out = [float(x.replace(",", ".")) for x in re.split(r"[;\s]+|,\s+", text.strip()) if x]
+    if not np.isfinite(out).all():
+        raise ValueError(text)
+    return sorted(set(out))
+
+
 def sgs(xyz, vals, targets, vario, n_real=20, k_data=16, k_sim=8, seed=0):
     """Simulación gaussiana secuencial (kriging simple en normal scores, camino aleatorio).
     -> (M, n_real) leyes simuladas en `targets`.
@@ -698,6 +721,23 @@ def demo():
     pr = indicator_kriging(ix, iv, np.column_stack([r2.uniform(-200, 600, (500, 2)), r2.uniform(-50, 150, 500)]), 1.0, gv)
     assert np.isfinite(pr).all() and 0 <= pr.min() and pr.max() <= 1 and pr.min() < 0.1 and pr.max() > 0.9, pr
     assert (indicator_kriging(ix, iv, ix[:3], 5.0, gv) == 0).all()  # corte sobre todas las leyes: P = 0 sin ajustar
+
+    # relaciones de orden: [0.6, 0.7, 0.2] -> arriba (mín. acumulado) [0.6, 0.6, 0.2], abajo (máx. acumulado desde
+    # el final) [0.7, 0.7, 0.2], promedio [0.65, 0.65, 0.2]; una fila ordenada no cambia; NaN se conservan
+    oc = order_relations([[0.6, 0.7, 0.2], [0.9, 0.5, 0.1], [np.nan, np.nan, np.nan], [0.3, np.nan, 0.4], [1.2, 0.5, -0.1]])
+    assert np.allclose(oc[:2], [[0.65, 0.65, 0.2], [0.9, 0.5, 0.1]]), oc
+    assert np.isnan(oc[2]).all() and np.isnan(oc[3, 1]) and np.allclose(oc[3, [0, 2]], [0.35, 0.35]), oc
+    assert np.allclose(oc[4], [1.0, 0.5, 0.0]), oc  # primero recorta a [0, 1]
+    # campo «Cortes de indicador»: «;» o espacios separan, coma sin espacio = decimal, «, » = separador antiguo
+    for t, want in (("0,5", [0.5]), ("0.5; 1", [0.5, 1.0]), ("0,5; 1", [0.5, 1.0]), ("0.5 1", [0.5, 1.0]), ("", []),
+                    ("  ", []), ("0.5, 1", [0.5, 1.0]), ("1; 0,5; 1", [0.5, 1.0]), ("0,5, 1,5", [0.5, 1.5])):
+        assert parse_cutoffs(t) == want, (t, parse_cutoffs(t))
+    for t in ("abc", "0.5; x", "0.5,1", "nan"):
+        try:
+            parse_cutoffs(t)
+            raise AssertionError(t)
+        except ValueError:
+            pass
 
     print(f"estimation: OK  {v}\n  validación cruzada RMSE: isótropo {rmse['iso']:.3f}, bien orientado "
           f"{rmse['bien']:.3f}, girado 90° {rmse['girado']:.3f}; búsqueda chica: {np.isnan(small).sum()} sin estimar")
