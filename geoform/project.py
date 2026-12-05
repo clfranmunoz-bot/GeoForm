@@ -54,7 +54,7 @@ DEFAULTS = {
     "planned_holes": [],           # [{name, x, y, elev (None = terreno), azimuth, dip, length}] sondajes propuestos
     "indicator_cutoffs": [],       # kriging de indicadores: P(ley ≥ corte) por bloque, una por corte (vacío = no calcula)
     "sections": [],                # [{name, x, y, azimuth, width}] secciones guardadas del Perfil 2D (la activa es "section")
-    "fault_filter": 0.0,           # m: descarta contactos de sondaje a menos de esto de una falla que los desplaza (0 = no)
+    "fault_filter": 3.0,           # m: descarta contactos de sondaje a menos de esto de una falla que los desplaza (0 = no)
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -378,8 +378,8 @@ def demo():
     p.log = lambda *_: None
     p.build()
     # sin agrupar y todos los contactos de depósito = volúmenes de antes (2026-12-05, celda 15)
-    before = {"Cobertura": 5913000.0, "Volcanico": 44546625.0, "Sedimentario": 34458750.0,
-              "Basamento": 63448312.5, "Porfido": 15103125.0, "Veta": 303649.6412912625}
+    before = {"Cobertura": 5913000.0, "Volcanico": 44487562.5, "Sedimentario": 34396312.5,  # con fault_filter 3 m
+              "Basamento": 63569812.5, "Porfido": 15103125.0, "Veta": 303649.6412912625}
     vm = p.model.volumes()
     assert p.cfg["interval_edits"] == []  # sin tramos reasignados: mismos volúmenes
     assert list(vm) == list(before) and np.allclose(list(vm.values()), list(before.values()), rtol=1e-9), vm
@@ -549,7 +549,7 @@ def demo():
         assert r.load().cfg["faults"][0]["affects"] == ["Secuencia", "Basamento"], r.cfg["faults"]
         with open(os.path.join(tmp, "sin_filtro.geoform"), "w", encoding="utf-8") as fh:
             json.dump({k: v for k, v in old.items() if k != "fault_filter"}, fh)
-        assert Project.open(fh.name).cfg["fault_filter"] == 0.0
+        assert Project.open(fh.name).cfg["fault_filter"] == 3.0
     rep = p.report()
     assert "FALLAS" in rep and "Techo Sedimentario" in rep, rep
     print(f"project: OK  borde blando {nb} 30 m: ley media de bloques {np.nanmean(g):.3f} -> {soft_mean:.3f}\n"
