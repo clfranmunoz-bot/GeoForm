@@ -48,6 +48,7 @@ DEFAULTS = {
     # búsqueda del kriging de bloques: min/max compósitos y radios (mayor, semi-mayor, menor) del
     # elipsoide, orientado como el variograma; radii None = sin límite
     "search": {"min": 1, "max": 24, "radii": None},
+    "sections": [],                # [{name, x, y, azimuth, width}] secciones guardadas del Perfil 2D (la activa es "section")
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -373,15 +374,18 @@ def demo():
     lo, _, hi = p.sim_percentiles()
     assert lo <= hi and 0 <= np.nanmin(p.blocks.cell_data["prob"]) <= np.nanmax(p.blocks.cell_data["prob"]) <= 1
     with tempfile.TemporaryDirectory() as tmp:
+        p.cfg["sections"] = [{"name": "S-01", "x": 1250.5, "y": 2300.25, "azimuth": 45.0, "width": 30.0}]
         q = Project.open(p.save(os.path.join(tmp, "x.geoform")))
         assert json.dumps(q.cfg["faults"]) == json.dumps(p.cfg["faults"]) and os.path.exists(q.file("collars"))
+        assert q.cfg["sections"] == p.cfg["sections"] and DEFAULTS["sections"] == []  # secciones guardadas
         # .geoform antiguo, sin las claves nuevas: toma los valores por defecto y carga igual
-        old = {k: v for k, v in q.cfg.items() if k not in ("contacts", "lith_groups")}
+        old = {k: v for k, v in q.cfg.items() if k not in ("contacts", "lith_groups", "sections")}
         with open(os.path.join(tmp, "viejo.geoform"), "w", encoding="utf-8") as fh:
             json.dump(old, fh)
         o = Project.open(fh.name)
         o.log = lambda *_: None
         assert o.cfg["contacts"] == {} and o.cfg["lith_groups"] == {} and o.load().units == p.units, o.units
+        assert o.cfg["sections"] == []
         assert all("points" not in f for f in o.cfg["faults"])  # fallas planas: sin la clave nueva
         # falla por puntos: guardar y abrir los conserva tal cual
         pts = [[1300.0, 2250.0, 450.0], [1360.0, 2300.0, 380.0], [1320.0, 2330.0, 300.0], [1280.0, 2260.0, 330.0]]
