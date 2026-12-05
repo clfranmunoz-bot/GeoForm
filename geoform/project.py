@@ -9,7 +9,7 @@ from collections import Counter
 
 import numpy as np
 
-from .app import DATA_DIR, group_intervals, load_assays, load_project, unit_order
+from .app import DATA_DIR, edit_intervals, group_intervals, load_assays, load_project, unit_order
 
 DEFAULTS = {
     "name": "Proyecto",
@@ -50,6 +50,7 @@ DEFAULTS = {
     # búsqueda del kriging de bloques: min/max compósitos y radios (mayor, semi-mayor, menor) del
     # elipsoide, orientado como el variograma; radii None = sin límite
     "search": {"min": 1, "max": 24, "radii": None},
+    "interval_edits": [],          # [{hole, from, to, lithology}] tramos reasignados al cargar (el CSV no cambia)
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -94,9 +95,14 @@ class Project:
         mp, self.problems = self.cfg["mappings"], []  # problems: [(sondaje, tabla, fila, descripción)]
         self.collars, self.surveys, self.intervals, units = load_project(
             self.file("collars"), self.file("surveys"), self.file("intervals"), mp, self.problems)
+        csv_units = units
+        if self.cfg["interval_edits"]:  # tramos reasignados (el CSV no cambia), antes de agrupar
+            self.intervals = edit_intervals(self.intervals, self.cfg["interval_edits"], self.problems)
+            units = unit_order(self.intervals)
         n = Counter(l for ints in self.intervals.values() for *_, l in ints)
         self.lith_counts = {u: n[u] for u in units}  # códigos del CSV, de somero a profundo
         groups = {k: v for k, v in self.cfg["lith_groups"].items() if v}
+        new = {groups.get(u) or u for u in units if u not in csv_units}  # litologías que solo crean las ediciones
         if groups:  # agrupación: la configuración pasa a nombrar los grupos
             self.intervals = group_intervals(self.intervals, groups)
             units = unit_order(self.intervals)
@@ -109,6 +115,10 @@ class Project:
             c["soft_boundary"] = {tr(u): d for u, d in c["soft_boundary"].items()}
         intr, veins = self.cfg["intrusions"], self.cfg["veins"]
         self.strat = [u for u in (self.cfg["stratigraphy"] or units) if u not in intr and u not in veins]
+        for u in units:  # unidad nueva de una edición: entra a la estratigrafía según la profundidad media de su techo
+            if u in new and u not in self.strat and u not in intr and u not in veins:
+                self.strat.insert(next((i for i, s in enumerate(self.strat)
+                                        if s in units and units.index(s) > units.index(u)), len(self.strat)), u)
         self.units = self.strat + list(intr) + [v for v in veins if v in units]
         self.assays = load_assays(self.file("assays"), self.cfg["element"], mp.get("assays"), self.collars,
                                   self.problems) if self.file("assays") else None
@@ -329,6 +339,7 @@ def demo():
     before = {"Cobertura": 5913000.0, "Volcanico": 44546625.0, "Sedimentario": 34458750.0,
               "Basamento": 63448312.5, "Porfido": 15103125.0, "Veta": 303649.6412912625}
     vm = p.model.volumes()
+    assert p.cfg["interval_edits"] == []  # sin tramos reasignados: mismos volúmenes
     assert list(vm) == list(before) and np.allclose(list(vm.values()), list(before.values()), rtol=1e-9), vm
     # análisis de contacto dominio | vecino con más contactos: muestras a ambos lados, pórfido más rico
     b, c, m, n, nc = p.contact_analysis(p.cfg["domain"])
@@ -344,6 +355,24 @@ def demo():
     assert abs(vq["Secuencia"] - before["Volcanico"] - before["Sedimentario"]) < 0.05 * vq["Secuencia"], vq
     assert q.lith_counts == p.lith_counts and sum(len(v) for v in q.intervals.values()) < n0  # CSV intacto, se funden
     assert not any(a[2] == b[2] and a[1] == b[0] for v in q.intervals.values() for a, b in zip(v, v[1:]))
+    # tramos reasignados: 300 m de pórfido de DDH-120 pasan a Volcanico (30 compósitos de 10 m menos en el dominio),
+    # una litología nueva entra a la estratigrafía según su profundidad y una edición inválida se reporta
+    from .estimation import domain_composites as dc
+
+    e = demo_project()
+    e.cfg.update(cell=15.0, interval_edits=[{"hole": "DDH-120", "from": 100.0, "to": 400.0, "lithology": "Volcanico"},
+                                            {"hole": "DDH-000", "from": 100.0, "to": 134.0, "lithology": "Andesita"},
+                                            {"hole": "NO-EXISTE", "from": 0.0, "to": 10.0, "lithology": "Volcanico"}])
+    e.log = lambda *_: None
+    e.load()
+    assert e.intervals["DDH-120"] == [(0.0, 12.0, "Cobertura"), (12.0, 42.0, "Volcanico"), (42.0, 100.0, "Porfido"),
+                                      (100.0, 400.0, "Volcanico"), (400.0, 436.0, "Porfido")], e.intervals["DDH-120"]
+    ncomp = lambda r: len(dc(r.collars, r.surveys, r.intervals, r.assays, "Porfido", r.cfg["composite"])[1])  # noqa: E731
+    assert ncomp(p) - ncomp(e) == 30, (ncomp(p), ncomp(e))
+    assert [x[:3] for x in e.problems if x[1] == "interval_edits"] == [("NO-EXISTE", "interval_edits", 3)], e.problems
+    assert e.strat == ["Cobertura", "Volcanico", "Andesita", "Sedimentario", "Basamento"] and "Andesita" in e.units
+    e.build(estimate=False)
+    assert e.model.volumes()["Andesita"] > 0 and "Andesita" in e.validation()[1], e.model.volumes()
     # variograma y búsqueda por defecto = pipeline anterior (Variogram(xyz, vals) isótropo, 24 vecinos sin radio)
     from .estimation import Variogram, domain_block_model, domain_composites
 
@@ -405,12 +434,18 @@ def demo():
         q = Project.open(p.save(os.path.join(tmp, "x.geoform")))
         assert json.dumps(q.cfg["faults"]) == json.dumps(p.cfg["faults"]) and os.path.exists(q.file("collars"))
         # .geoform antiguo, sin las claves nuevas: toma los valores por defecto y carga igual
-        old = {k: v for k, v in q.cfg.items() if k not in ("contacts", "lith_groups", "soft_boundary")}
+        old = {k: v for k, v in q.cfg.items() if k not in ("contacts", "lith_groups", "soft_boundary", "interval_edits")}
         with open(os.path.join(tmp, "viejo.geoform"), "w", encoding="utf-8") as fh:
             json.dump(old, fh)
         o = Project.open(fh.name)
         o.log = lambda *_: None
         assert o.cfg["contacts"] == {} and o.cfg["lith_groups"] == {} and o.load().units == p.units, o.units
+        assert o.cfg["interval_edits"] == [] and o.intervals == p.intervals
+        # tramos reasignados: guardar y abrir los conserva y vuelven a aplicarse al cargar
+        o.cfg["interval_edits"] = e.cfg["interval_edits"][:2]
+        r = Project.open(o.save(os.path.join(tmp, "tramos.geoform")))
+        r.log = lambda *_: None
+        assert r.cfg["interval_edits"] == e.cfg["interval_edits"][:2] and r.load().intervals == e.intervals
         assert all("points" not in f for f in o.cfg["faults"])  # fallas planas: sin la clave nueva
         # falla por puntos: guardar y abrir los conserva tal cual
         pts = [[1300.0, 2250.0, 450.0], [1360.0, 2300.0, 380.0], [1320.0, 2330.0, 300.0], [1280.0, 2260.0, 330.0]]

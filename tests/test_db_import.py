@@ -7,7 +7,7 @@ import tempfile
 
 import numpy as np
 
-from geoform.app import load_assays, load_project
+from geoform.app import edit_intervals, load_assays, load_project
 from geoform.db import create_db
 from geoform.importers.csv_importer import (ImportError_, import_assays, import_collars, import_intervals,
                                             import_surveys, read_table, validate)
@@ -106,6 +106,24 @@ def main():
         end = np.array([100 + 50 * np.cos(np.radians(45)), 0.0, -500 + 50 * np.sin(np.radians(45))])
         assert np.allclose(_point_at_depth(mds, path, 50.0), end), path
         assert np.allclose(_point_at_depth(mds, path, 25.0), (path[0] + end) / 2), path
+
+    # reasignación de tramos (cfg["interval_edits"]): resultados escritos a mano
+    ints = {"H": [(0.0, 100.0, "A")], "G": [(0.0, 10.0, "A"), (10.0, 30.0, "B"), (30.0, 50.0, "C"), (50.0, 80.0, "D")],
+            "K": [(0.0, 10.0, "A"), (20.0, 30.0, "A")]}
+    ed = lambda h, f, t, l: {"hole": h, "from": f, "to": t, "lithology": l}  # noqa: E731
+    split = edit_intervals(ints, [ed("H", 40, 60, "B")])
+    assert split["H"] == [(0, 40, "A"), (40, 60, "B"), (60, 100, "A")] and split["G"] is ints["G"], split
+    assert ints["H"] == [(0.0, 100.0, "A")] and edit_intervals(ints, []) == ints  # no modifica la entrada
+    assert edit_intervals(ints, [ed("G", 5, 60, "X")])["G"] == [(0, 5, "A"), (5, 60, "X"), (60, 80, "D")]
+    assert edit_intervals(ints, [ed("H", 40, 60, "B"), ed("H", 40, 60, "A")]) == ints  # restituye: se funde
+    assert edit_intervals(ints, [ed("H", 20, 60, "B"), ed("H", 40, 80, "C")])["H"] == [  # manda la última
+        (0, 20, "A"), (20, 40, "B"), (40, 80, "C"), (80, 100, "A")]
+    assert edit_intervals(ints, [ed("H", 150, 200, "B")]) == ints  # bajo el fondo: sin cambios
+    assert edit_intervals(ints, [ed("K", 5, 25, "B")])["K"] == [(0, 5, "A"), (5, 10, "B"), (20, 25, "B"), (25, 30, "A")]
+    problems = []
+    assert edit_intervals(ints, [ed("ZZ", 0, 10, "B"), ed("H", 60, 40, "B"), ed("H", 10, 20, "")], problems) == ints
+    assert [p[:3] for p in problems] == [("ZZ", "interval_edits", 1), ("H", "interval_edits", 2),
+                                         ("H", "interval_edits", 3)] and "no existe" in problems[0][3], problems
     print("OK: schema + importadores CSV (carga, formatos tolerantes, mapeo y validación de sondajes)")
 
 
