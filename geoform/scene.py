@@ -256,20 +256,40 @@ def set_view(plotter, project, azimuth=225.0, elevation=30.0, zoom=1.0):
     plotter.camera.up = (0, 0, 1)
 
 
+def _nice(lo, hi, target=5):
+    """Límites y nº de marcas en valores redondos (paso 1, 2 o 5 × 10^k) que cubren [lo, hi]."""
+    raw = max(hi - lo, 1e-9) / target
+    mag = 10 ** np.floor(np.log10(raw))
+    step = mag * min((1, 2, 5, 10), key=lambda m: abs(m * mag - raw))
+    lo, hi = np.floor(lo / step) * step, np.ceil(hi / step) * step
+    return lo, hi, int(round((hi - lo) / step)) + 1
+
+
 def decorate(plotter, project, zscale=1.0):
     import pyvista as pv
+    from vtkmodules.vtkCommonCore import vtkStringArray
 
     c = colors()
     plotter.set_background(c["bg"][0], top=c["bg"][1])
-    b = list(plotter.bounds)
-    b[4], b[5] = b[4] / zscale, b[5] / zscale  # etiquetas en cotas reales con exageración vertical
-    grid = plotter.show_grid(xtitle="East (X)", ytitle="North (Y)", ztitle="Elev (Z)", color=c["grid"],
-                             font_family="arial", font_size=10, fmt="%.0f", n_xlabels=5, n_ylabels=5, n_zlabels=4,
-                             axes_ranges=b)
+    b = plotter.bounds
+    (x0, x1, nx), (y0, y1, ny) = _nice(b[0], b[1]), _nice(b[2], b[3])
+    z0, z1, nz = _nice(b[4] / zscale, b[5] / zscale, 4)  # cotas reales con exageración vertical
+    # caja en coordenadas redondas, grilla fina solo en las caras de atrás y rótulos 2D (nítidos, sin rotar)
+    grid = plotter.show_bounds(bounds=[x0, x1, y0, y1, z0 * zscale, z1 * zscale], axes_ranges=[x0, x1, y0, y1, z0, z1],
+                               xtitle="", ytitle="", ztitle="", color=c["grid"],  # la unidad va en cada rótulo
+                               location="outer", grid="back", ticks="outside", minor_ticks=False,
+                               use_3d_text=False, bold=False, font_family="arial", font_size=12, fmt="%.0f",
+                               n_xlabels=nx, n_ylabels=ny, n_zlabels=nz)
     rgb = pv.Color(c["text"]).float_rgb  # rótulos en color de texto: el gris de la grilla no se lee sobre blanco
     for i in range(3):
         grid.GetTitleTextProperty(i).SetColor(rgb)
         grid.GetLabelTextProperty(i).SetColor(rgb)
+    for i, (lo, hi, n, suf) in enumerate(((x0, x1, nx, " E"), (y0, y1, ny, " N"), (z0, z1, nz, " m"))):
+        labels = vtkStringArray()
+        for v in np.linspace(lo, hi, n):
+            labels.InsertNextValue(f"{v:.0f}{suf}")
+        grid.SetAxisLabels(i, labels)
+    grid.SetUse2DMode(True)  # rótulos horizontales en pantalla (en 3D salen girados e ilegibles)
     plotter.add_axes(color=c["text"], line_width=2)
     plotter.enable_anti_aliasing("fxaa")  # ssaa renderiza 4x: muy lento al rotar
 
