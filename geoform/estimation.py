@@ -44,13 +44,11 @@ def adjacent_units(intervals, unit):
     return n
 
 
-def contact_analysis(intervals, assays, a, b, length=10.0, bin=10.0, max_dist=100.0, topcut=None):
-    """Análisis de contacto A|B (borde duro o blando): ley media contra distancia, a lo largo del sondaje,
-    al contacto A|B más cercano; negativa del lado A, positiva del lado B. Cada compósito de `length` m
-    (como domain_composites, con top-cut opcional) de A o B usa solo contactos a los que llega sin cruzar
-    otra unidad. -> (centros de franja, ley media (NaN sin muestras), nº de muestras, nº de contactos A|B)."""
-    edges = np.arange(-max_dist, max_dist + bin / 2, bin)
-    d_all, v_all, n_contacts = [], [], 0
+def contact_distances(intervals, assays, a, b, length=10.0):
+    """Compósitos de `length` m (como domain_composites) de A o B y su distancia, a lo largo del sondaje, al
+    contacto A|B más cercano al que llegan sin cruzar otra unidad (− lado A, + lado B).
+    -> ([(sondaje, profundidad media, ley, distancia, unidad)], nº de contactos A|B)."""
+    out, n_contacts = [], 0
     for hid, ints in intervals.items():
         cs = [j for j in range(len(ints) - 1)  # contacto entre ints[j] e ints[j + 1]
               if {ints[j][2], ints[j + 1][2]} == {a, b} and abs(ints[j][1] - ints[j + 1][0]) < 1e-6]
@@ -69,9 +67,38 @@ def contact_analysis(intervals, assays, a, b, length=10.0, bin=10.0, max_dist=10
                     dist = abs(md - ints[j][1])
                     best = dist if best is None else min(best, dist)
             if best is not None:
-                d_all.append(-best if lith == a else best)
-                v_all.append(g if topcut is None else min(g, topcut))
-    d, val = np.asarray(d_all, float), np.asarray(v_all, float)
+                out.append((hid, md, g, -best if lith == a else best, lith))
+    return out, n_contacts
+
+
+def soft_boundary_composites(collars, surveys, intervals, assays, domain, soft, length=10.0):
+    """Borde blando: compósitos de cada unidad vecina de `soft` ({unidad: distancia m}) a no más de esa
+    distancia del contacto con `domain` (misma medida que contact_analysis). Distancia ≤ 0, la propia
+    unidad del dominio o sondajes fuera de collars no aportan. -> (xyz (N,3), valores, sondajes, {unidad: n})."""
+    xyz, vals, hids, counts = [], [], [], {}
+    for unit, dmax in soft.items():
+        counts[unit] = 0
+        if dmax <= 0 or unit == domain:
+            continue
+        for hid, md, g, d, lith in contact_distances(intervals, assays, domain, unit, length)[0]:
+            if lith == unit and d <= dmax and hid in collars:  # por unidad: un punto medio en el contacto (d = 0) es de la vecina
+                x, y, z, az, dip = collars[hid]
+                xyz.append(_point_at_depth(*hole_path(x, y, z, az, dip, surveys.get(hid, [])), md))
+                vals.append(g)
+                hids.append(hid)
+                counts[unit] += 1
+    return np.asarray(xyz, float).reshape(-1, 3), np.asarray(vals, float), np.asarray(hids), counts
+
+
+def contact_analysis(intervals, assays, a, b, length=10.0, bin=10.0, max_dist=100.0, topcut=None):
+    """Análisis de contacto A|B (borde duro o blando): ley media contra distancia, a lo largo del sondaje,
+    al contacto A|B más cercano; negativa del lado A, positiva del lado B. Cada compósito de `length` m
+    (como domain_composites, con top-cut opcional) de A o B usa solo contactos a los que llega sin cruzar
+    otra unidad. -> (centros de franja, ley media (NaN sin muestras), nº de muestras, nº de contactos A|B)."""
+    edges = np.arange(-max_dist, max_dist + bin / 2, bin)
+    rows, n_contacts = contact_distances(intervals, assays, a, b, length)
+    d = np.asarray([r[3] for r in rows], float)
+    val = np.asarray([r[2] if topcut is None else min(r[2], topcut) for r in rows], float)
     idx = np.digitize(d, edges) - 1
     ok = (idx >= 0) & (idx < len(edges) - 1) & (np.abs(d) <= max_dist)
     n = np.bincount(idx[ok], minlength=len(edges) - 1)
@@ -633,6 +660,17 @@ def demo():
     c, m, n, nc = contact_analysis(aba, val, "A", "B", 5.0, 10.0, 50.0)
     assert nc == 2 and n[c > 0].tolist() == [4, 0, 0, 0, 0] and np.allclose(m[c > 0][0], 3.0), (c, n)  # B: 2,5 y 7,5 m
     assert n[c < 0].tolist() == [0, 4, 4, 4, 4] and np.allclose(m[c < 0][1:], 1.0), n  # A: 8 + 8 muestras a < 40 m
+
+    # borde blando: A 0-50 m, B 50-100 m; 20 m -> los compósitos de 5 m de B con punto medio entre 50 y 70 m
+    col, sur = {"H": (0.0, 0.0, 0.0, 0.0, -90.0)}, {"H": [(100.0, 0.0, -90.0)]}
+    ab = {"H": [(0.0, 50.0, "A"), (50.0, 100.0, "B")]}
+    sx, sv, sh, cnt = soft_boundary_composites(col, sur, ab, one, "A", {"B": 20.0}, 5.0)
+    assert np.allclose(sorted(sx[:, 2]), [52.5, 57.5, 62.5, 67.5]) and np.allclose(sv, 3.0) and cnt == {"B": 4}, sx
+    sx = soft_boundary_composites(col, sur, ab, one, "A", {"B": 20.0}, 20.0)[0]  # punto medio justo en el contacto
+    assert np.allclose(sorted(sx[:, 2]), [50.0, 70.0]), sx
+    acb = {"H": [(0.0, 40.0, "A"), (40.0, 60.0, "C"), (60.0, 100.0, "B")]}
+    for ints, soft in ((acb, {"B": 20.0}), (ab, {"B": 0.0}), (ab, {"C": 20.0}), (ab, {"A": 20.0})):
+        assert len(soft_boundary_composites(col, sur, ints, one, "A", soft, 5.0)[1]) == 0, (ints, soft)
 
     print(f"estimation: OK  {v}\n  validación cruzada RMSE: isótropo {rmse['iso']:.3f}, bien orientado "
           f"{rmse['bien']:.3f}, girado 90° {rmse['girado']:.3f}; búsqueda chica: {np.isnan(small).sum()} sin estimar")

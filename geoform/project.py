@@ -25,6 +25,8 @@ DEFAULTS = {
     "cell": 10.0,
     "element": "Cu", "unit": "%",
     "domain": None,                # litología donde se estima la ley
+    "soft_boundary": {},           # {unidad vecina: m} borde blando: sus compósitos a ≤ m del contacto entran a
+                                   # estimar el dominio (no al variograma); vacío = borde duro con todas
     "composite": 10.0,
     "block": [10.0, 10.0, 10.0],
     "density": {},                 # {litología: t/m3}; default 2.6
@@ -104,6 +106,7 @@ class Project:
                     c[key] = list(dict.fromkeys(map(tr, c[key])))
             c["domain"] = c["domain"] and tr(c["domain"])
             c["contacts"] = {tr(u): t for u, t in c["contacts"].items()}
+            c["soft_boundary"] = {tr(u): d for u, d in c["soft_boundary"].items()}
         intr, veins = self.cfg["intrusions"], self.cfg["veins"]
         self.strat = [u for u in (self.cfg["stratigraphy"] or units) if u not in intr and u not in veins]
         self.units = self.strat + list(intr) + [v for v in veins if v in units]
@@ -158,11 +161,24 @@ class Project:
                                manual=(vc["nugget"], vc["sill"], vc["range"]) if vc["mode"] == "manual" else None)
         self.log(f"Variograma ({len(vals)} compósitos en {dom or 'todo'}): {self.vario}")
         if dom:
-            from .estimation import cross_validate
+            from .estimation import cross_validate, soft_boundary_composites
             from .pit import optimize
 
-            self.blocks = domain_block_model(self.model, dom, xyz, vals, hids, tuple(self.cfg["block"]), self.vario, self.cfg["method"],
-                                             self.cfg["search"])
+            ex, ev, eh = xyz, vals, hids  # datos de estimación = dominio + vecinas de borde blando
+            self.soft_comp = {}
+            if self.cfg["soft_boundary"]:
+                sx, sv, sh, self.soft_comp = soft_boundary_composites(
+                    self.collars, self.surveys, self.intervals, self.assays, dom, self.cfg["soft_boundary"],
+                    self.cfg["composite"])
+                self.log("Borde blando: " + ", ".join(f"{u} +{n} compósitos (≤ {self.cfg['soft_boundary'][u]:g} m)"
+                                                     for u, n in self.soft_comp.items()))
+                if len(sv):
+                    sv = np.minimum(sv, self.cfg["topcut"]) if self.cfg["topcut"] else sv
+                    ex, ev, eh = np.vstack([xyz, sx]), np.concatenate([vals, sv]), np.concatenate([hids, sh])
+            self.n_est = len(ev)
+            self.blocks = domain_block_model(self.model, dom, ex, ev, eh, tuple(self.cfg["block"]), self.vario,
+                                             self.cfg["method"], self.cfg["search"])
+            # validación cruzada solo con compósitos del dominio: valida el variograma, que se ajusta con ellos
             self.xval = cross_validate(xyz, vals, self.vario)
             self.log("Validación cruzada: " + ", ".join(f"{k} {v:.3f}" for k, v in self.xval[2].items()))
             if self.cfg["simulations"]:
@@ -335,6 +351,19 @@ def demo():
     assert np.allclose([v.nugget, v.sill, v.range_major], [0.031065353522925988, 0.16518223724089096,
                                                            130.07726381488112], rtol=1e-6), v  # cifras de 2026-12-04
     assert np.isfinite(g).sum() == 15129 and np.isclose(np.nansum(g), 18650.3251127566, rtol=1e-6), np.nansum(g)
+    gt0 = p.grade_tonnage()  # ley-tonelaje de 2026-12-05 (corte 0, 1.0 y 1.5) con borde duro
+    assert np.allclose([gt0[0][1:3], gt0[7][1:3], gt0[9][1:3]], [[40848300.0, 1.2327533288886638],
+                       [31857300.0, 1.3487008463404546], [7681500.0, 1.666282233141302]], rtol=1e-9), gt0
+    assert p.soft_comp == {} and p.n_est == len(p.comp[1])  # borde duro: solo compósitos del dominio
+    # borde blando de 30 m hacia el vecino con más contactos: más datos, mismo variograma, ley media más baja
+    nb = p.contact_analysis(p.cfg["domain"])[0]
+    p.cfg["soft_boundary"] = {nb: 30.0}  # dict nuevo: el de DEFAULTS no se toca
+    p.estimate()
+    gs = p.blocks.cell_data["grade"]
+    assert p.soft_comp[nb] > 0 and p.n_est == len(p.comp[1]) + p.soft_comp[nb], (p.soft_comp, p.n_est)
+    assert (p.vario.nugget, p.vario.sill, p.vario.range_major) == (v.nugget, v.sill, v.range_major)
+    assert np.nanmean(gs) < np.nanmean(g) and np.isfinite(gs).sum() >= np.isfinite(g).sum(), np.nanmean(gs)
+    soft_mean, p.cfg["soft_boundary"] = np.nanmean(gs), {}
     xyz, vals, hids = domain_composites(p.collars, p.surveys, p.intervals, p.assays, p.cfg["domain"], p.cfg["composite"])
     old = Variogram(xyz, vals)
     assert (old.nugget, old.sill, old.range_major) == (v.nugget, v.sill, v.range_major)
@@ -376,7 +405,7 @@ def demo():
         q = Project.open(p.save(os.path.join(tmp, "x.geoform")))
         assert json.dumps(q.cfg["faults"]) == json.dumps(p.cfg["faults"]) and os.path.exists(q.file("collars"))
         # .geoform antiguo, sin las claves nuevas: toma los valores por defecto y carga igual
-        old = {k: v for k, v in q.cfg.items() if k not in ("contacts", "lith_groups")}
+        old = {k: v for k, v in q.cfg.items() if k not in ("contacts", "lith_groups", "soft_boundary")}
         with open(os.path.join(tmp, "viejo.geoform"), "w", encoding="utf-8") as fh:
             json.dump(old, fh)
         o = Project.open(fh.name)
@@ -386,9 +415,12 @@ def demo():
         # falla por puntos: guardar y abrir los conserva tal cual
         pts = [[1300.0, 2250.0, 450.0], [1360.0, 2300.0, 380.0], [1320.0, 2330.0, 300.0], [1280.0, 2260.0, 330.0]]
         o.cfg["faults"] = [{**o.cfg["faults"][0], "points": pts}]
+        assert o.cfg["soft_boundary"] == {}  # .geoform sin la clave: borde duro
+        o.cfg["soft_boundary"] = {"Volcanico": 30.0}
         r = Project.open(o.save(os.path.join(tmp, "curva.geoform")))
-        assert r.cfg["faults"][0]["points"] == pts, r.cfg["faults"]
-    print("project: OK\n" + p.report())
+        assert r.cfg["faults"][0]["points"] == pts and r.cfg["soft_boundary"] == {"Volcanico": 30.0}, r.cfg
+    print(f"project: OK  borde blando {nb} 30 m: ley media de bloques {np.nanmean(g):.3f} -> {soft_mean:.3f}\n"
+          + p.report())
 
 
 if __name__ == "__main__":
