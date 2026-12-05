@@ -3,7 +3,7 @@ bloques restringido al dominio geológico y curva ley-tonelaje."""
 import numpy as np
 
 from .grade import composite
-from .kriging import ordinary_kriging_3d, ordinary_kriging_3d_variance
+from .kriging import ordinary_kriging_3d, ordinary_kriging_3d_variance, simple_kriging_3d
 from .model import _point_at_depth, hole_path
 
 # JORC classification categories (1-indexed in classify output)
@@ -351,11 +351,11 @@ def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10
     centers = np.asarray(vox.cell_centers().points)
     mask = model.label_at(centers) == k
     grade = np.full(len(centers), np.nan)
-    if method == "kriging":
+    if method in ("kriging", "simple_kriging"):  # simple: media conocida = media de los compósitos del dominio
         kw = vario.kriging_kwargs() if vario is not None else {}
         s = search or {"min": 1, "max": 24, "radii": None}
-        grade[mask] = ordinary_kriging_3d(xyz, vals, centers[mask], n_neighbors=s["max"], min_samples=s["min"],
-                                          search_radii=s["radii"], **kw)
+        grade[mask] = (simple_kriging_3d if method == "simple_kriging" else ordinary_kriging_3d)(
+            xyz, vals, centers[mask], n_neighbors=s["max"], min_samples=s["min"], search_radii=s["radii"], **kw)
     elif method == "nearest":  # vecino más cercano (polígonos 3D): sin suavizado, referencia de sesgo
         from scipy.spatial import cKDTree
         grade[mask] = vals[cKDTree(xyz).query(centers[mask])[1]]
@@ -417,6 +417,22 @@ def classify(xyz, vals, hole_ids, centers, mask, vario, n=3, n_holes=None, k=3):
     
     out[mask] = np.where(meas_mask, 1, np.where(ind_mask, 2, 3))
     return out
+
+
+def indicator_kriging(xyz, vals, targets, cutoff, vario, search=None):
+    """Kriging de indicadores: P(ley ≥ cutoff) en `targets`. Indicador 1[ley ≥ cutoff] de los compósitos, su propio
+    variograma (ajustado con el modelo, la orientación y las razones de `vario`, el de la ley) y kriging ordinario con
+    la búsqueda `search` de domain_block_model; recortado a [0, 1] (los pesos negativos lo sacan del rango).
+    -> (M,) probabilidades (NaN donde la búsqueda no junta el mínimo de compósitos)."""
+    ind = (np.asarray(vals, float) >= cutoff).astype(float)
+    if ind.min() == ind.max():  # todos sobre o todos bajo el corte: sin varianza que ajustar
+        return np.full(len(targets), ind[0])
+    iv = Variogram(xyz, ind, model=vario.model_type, bearing=vario.bearing, plunge=vario.plunge, dip=vario.dip,
+                   aniso_ratios=vario.aniso_ratios)
+    s = search or {"min": 1, "max": 24, "radii": None}
+    p = ordinary_kriging_3d(xyz, ind, targets, n_neighbors=s["max"], min_samples=s["min"], search_radii=s["radii"],
+                            **iv.kriging_kwargs())
+    return np.clip(p, 0.0, 1.0)
 
 
 def sgs(xyz, vals, targets, vario, n_real=20, k_data=16, k_sim=8, seed=0):
@@ -671,6 +687,17 @@ def demo():
     acb = {"H": [(0.0, 40.0, "A"), (40.0, 60.0, "C"), (60.0, 100.0, "B")]}
     for ints, soft in ((acb, {"B": 20.0}), (ab, {"B": 0.0}), (ab, {"C": 20.0}), (ab, {"A": 20.0})):
         assert len(soft_boundary_composites(col, sur, ints, one, "A", soft, 5.0)[1]) == 0, (ints, soft)
+    # kriging de indicadores: mitad oeste (x < 200) sobre el corte 1, mitad este bajo el corte; grilla simétrica
+    # respecto de x = 200 -> P ≈ 1 lejos al oeste, ≈ 0 lejos al este, ≈ 0,5 en la frontera, siempre en [0, 1]
+    gx, gy, gz = np.meshgrid(np.arange(10.0, 400, 20), np.arange(20.0, 400, 40), np.arange(10.0, 100, 20), indexing="ij")
+    ix = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+    iv = np.where(ix[:, 0] < 200, 1.5, 0.3) + r2.normal(0, 0.1, len(ix))
+    gv = Variogram(ix, iv)  # el de la ley: el del indicador toma su modelo y orientación
+    pw, pe, pb = indicator_kriging(ix, iv, np.array([[30.0, 200, 50], [370.0, 200, 50], [200.0, 200, 50]]), 1.0, gv)
+    assert pw > 0.9 and pe < 0.1 and abs(pb - 0.5) < 0.1, (pw, pe, pb)
+    pr = indicator_kriging(ix, iv, np.column_stack([r2.uniform(-200, 600, (500, 2)), r2.uniform(-50, 150, 500)]), 1.0, gv)
+    assert np.isfinite(pr).all() and 0 <= pr.min() and pr.max() <= 1 and pr.min() < 0.1 and pr.max() > 0.9, pr
+    assert (indicator_kriging(ix, iv, ix[:3], 5.0, gv) == 0).all()  # corte sobre todas las leyes: P = 0 sin ajustar
 
     print(f"estimation: OK  {v}\n  validación cruzada RMSE: isótropo {rmse['iso']:.3f}, bien orientado "
           f"{rmse['bien']:.3f}, girado 90° {rmse['girado']:.3f}; búsqueda chica: {np.isnan(small).sum()} sin estimar")

@@ -1440,9 +1440,16 @@ class ParametersDialog(QtWidgets.QDialog):
         f.addRow("Razones de alcance", self.ratios)
         self.method = QtWidgets.QComboBox()
         self.method.addItems(["kriging", "idw", "nearest"])
-        self.method.setCurrentText(project.cfg["method"])
-        self.method.setToolTip("Kriging ordinario, inverso de la distancia o vecino más cercano")
+        self.method.addItem("kriging simple (media conocida)", "simple_kriging")  # rótulo ≠ clave: va en el dato
+        self.method.setCurrentIndex(max(0, self.method.findText(project.cfg["method"]),
+                                        self.method.findData(project.cfg["method"])))
+        self.method.setToolTip("Kriging ordinario, inverso de la distancia, vecino más cercano o kriging simple "
+                               "(media conocida = media de los compósitos del dominio)")
         f.addRow("Método de estimación", self.method)
+        self.ind_cutoffs = QtWidgets.QLineEdit(", ".join(f"{x:g}" for x in project.cfg["indicator_cutoffs"]))
+        self.ind_cutoffs.setToolTip("Leyes de corte del kriging de indicadores: «0.5, 1» o «0,5; 1». Una capa "
+                                    "«Probabilidad ≥ corte» y una fila en el reporte por corte. Vacío = no calcular")
+        f.addRow("Cortes de indicador", self.ind_cutoffs)
         self.sims = QtWidgets.QSpinBox(minimum=0, maximum=200, value=project.cfg["simulations"])
         self.sims.setToolTip("Realizaciones de simulación gaussiana secuencial (0 = no simular); "
                              "da P(ley ≥ primera envolvente) por bloque y P10/P50/P90 del tonelaje")
@@ -1546,7 +1553,13 @@ class ParametersDialog(QtWidgets.QDialog):
         c["cell"], c["composite"] = self.cell.value(), self.comp.value()
         c["block"] = [self.block.value()] * 3
         c["mesh_refinement"] = self.mesh_ref.value()
-        c["method"] = self.method.currentText()
+        c["method"] = self.method.currentData() or self.method.currentText()
+        t = self.ind_cutoffs.text()
+        try:  # «0.5, 1» o, con punto y coma entre cortes, coma decimal «0,5; 1»
+            c["indicator_cutoffs"] = [float(x.replace(",", ".")) for x in t.split(";" if ";" in t else ",") if x.strip()]
+        except ValueError:  # texto que no es una lista de números: se conservan los cortes anteriores
+            QtWidgets.QMessageBox.warning(self, "GeoForm", f"Cortes de indicador no válidos: «{t}». "
+                                                           "Escribe p. ej. «0.5, 1» o «0,5; 1».")
         c["drift"] = self.drift.currentText()
         r = [float(x) for x in self.ratios.text().replace(";", ",").split(",") if x.strip()]
         c["anisotropy"] = {"bearing": self.bearing.value(), "plunge": self.plunge.value(),
