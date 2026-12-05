@@ -39,7 +39,7 @@ DEFAULTS = {
     "pit": {},                     # parámetros económicos del pit (ver pit.DEFAULTS)
     "drift": "linear",             # tendencia de los RBF del modelo geológico: linear | quadratic
     "anisotropy": {"bearing": 0.0, "plunge": 0.0, "ratios": [1.0, 1.0, 1.0]},  # elipsoide de los RBF
-    "method": "kriging",           # estimación de bloques: kriging | idw | nearest
+    "method": "kriging",           # estimación de bloques: kriging | simple_kriging | idw | nearest
     # variograma de la ley: auto = ajuste (con el modelo y las direcciones elegidas); manual = nugget,
     # meseta y alcance mayor del usuario. ratios = semi-mayor/mayor y menor/mayor. bearing = azimut del
     # eje mayor, plunge = inmersión, dip = giro del semi-mayor (grados). Por defecto: isótropo automático.
@@ -48,6 +48,7 @@ DEFAULTS = {
     # búsqueda del kriging de bloques: min/max compósitos y radios (mayor, semi-mayor, menor) del
     # elipsoide, orientado como el variograma; radii None = sin límite
     "search": {"min": 1, "max": 24, "radii": None},
+    "indicator_cutoffs": [],       # kriging de indicadores: P(ley ≥ corte) por bloque, una por corte (vacío = no calcula)
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -165,6 +166,7 @@ class Project:
                                              self.cfg["search"])
             self.xval = cross_validate(xyz, vals, self.vario)
             self.log("Validación cruzada: " + ", ".join(f"{k} {v:.3f}" for k, v in self.xval[2].items()))
+            self.indicators()
             if self.cfg["simulations"]:
                 self.simulate()
             self.pit = optimize(self, self.cfg["pit"])
@@ -191,6 +193,27 @@ class Project:
 
     def sim_percentiles(self):
         return np.percentile(self.sims[1], [10, 50, 90])
+
+    def indicators(self):
+        """Kriging de indicadores en los bloques del dominio: cell_data 'prob_<corte>' = P(ley ≥ corte) por cada corte
+        de cfg["indicator_cutoffs"] (vacío = nada). Usa las leyes sin top-cut: el indicador no lo necesita y un corte
+        sobre el top-cut daría 0 en todo."""
+        from .estimation import indicator_kriging
+
+        b = self.blocks
+        m = b.cell_data["domain"] > 0
+        centers = np.asarray(b.cell_centers().points)[m]
+        for c in self.cfg["indicator_cutoffs"]:
+            p = np.full(b.n_cells, np.nan)
+            p[m] = indicator_kriging(self.comp[0], self.comp_raw, centers, c, self.vario, self.cfg["search"])
+            b.cell_data[f"prob_{c:g}"] = p
+            self.log(f"Kriging de indicadores {self.cfg['element']} ≥ {c:g}: probabilidad media {np.nanmean(p):.2f}")
+
+    def indicator_probs(self):
+        """[(corte, P(ley ≥ corte) por bloque)] de los cortes de indicador ya estimados en el modelo de bloques."""
+        b = self.blocks
+        return [(c, b.cell_data[f"prob_{c:g}"]) for c in self.cfg["indicator_cutoffs"]
+                if b is not None and f"prob_{c:g}" in b.cell_data]
 
     # -- reportes -------------------------------------------------------------------
     def density(self, unit):
@@ -274,6 +297,12 @@ class Project:
         if self.sims is not None:
             lines += ["", "SIMULACIÓN SGS ({} realizaciones): toneladas ≥ {:g}  P10 {:,.0f} · P50 {:,.0f} · P90 {:,.0f}".format(
                 len(self.sims[1]), self.sims[0], *self.sim_percentiles())]
+        ind = self.indicator_probs()
+        if ind:
+            bt = float(np.prod(self.cfg["block"])) * self.density(self.cfg["domain"])
+            lines += ["", "KRIGING DE INDICADORES  P(ley ≥ corte) por bloque",
+                      f"{'Corte ' + el + un:>12}{'P media':>10}{'t con P ≥ 0,5':>18}"]
+            lines += [f"{c:>12.2f}{np.nanmean(p):>10.2f}{(p >= 0.5).sum() * bt:>18,.0f}" for c, p in ind]
         if self.pit is not None:
             s = self.pit[1]
             lines += ["", "PIT ÓPTIMO (clausura máxima / Lerchs-Grossmann)",
@@ -358,6 +387,40 @@ def demo():
     p.cfg["variogram"], p.cfg["search"] = DEFAULTS["variogram"], DEFAULTS["search"]
     p.estimate()
     assert np.array_equal(p.blocks.cell_data["grade"], g, equal_nan=True)  # de vuelta a los valores por defecto
+    # por defecto sin indicadores: misma curva ley-tonelaje que antes del kriging simple / de indicadores (2026-12-05)
+    gt0 = p.grade_tonnage()
+    assert p.indicator_probs() == [] and not any(k.startswith("prob_") for k in p.blocks.cell_data), p.blocks.cell_data
+    assert np.allclose([r[1:3] for r in gt0], [[40848300.0, 1.2327533288886638]] * 5 + [  # (t, ley) cortes 0 a 1,5
+        [40589100.0, 1.2369409398840687], [36944100.0, 1.2889830375270293], [31857300.0, 1.3487008463404546],
+        [22285800.0, 1.4531753301745542], [7681500.0, 1.666282233141302]], rtol=1e-9), gt0
+    # kriging de indicadores (cortes 0,5 y 1): dos probabilidades en [0, 1], P(≥ 1) ≤ P(≥ 0,5) y crecen con la ley
+    from . import scene
+
+    p.cfg["indicator_cutoffs"] = [0.5, 1.0]
+    p.estimate()
+    probs = dict(p.indicator_probs())
+    ok = np.isfinite(g)
+    assert {"prob_0.5", "prob_1"} <= set(p.blocks.cell_data.keys()) and list(probs) == [0.5, 1.0], probs
+    assert all(0 <= np.nanmin(q) and np.nanmax(q) <= 1 for q in probs.values())
+    assert np.nanmean(probs[1.0]) <= np.nanmean(probs[0.5]), [np.nanmean(q) for q in probs.values()]
+    assert all(np.corrcoef(g[ok], q[ok])[0, 1] > 0 for q in probs.values())
+    assert np.array_equal(p.blocks.cell_data["grade"], g, equal_nan=True) and "KRIGING DE INDICADORES" in p.report()
+    assert {lab for _k, _g, lab, _b in scene.layers(p) if lab.startswith("Probabilidad Cu")} == {
+        "Probabilidad Cu ≥ 0.5", "Probabilidad Cu ≥ 1"}
+    # kriging simple (media = media de los compósitos): flujo completo; ley media de bloques cerca del ordinario
+    from .kriging import simple_kriging_3d
+
+    p.cfg["indicator_cutoffs"], p.cfg["method"] = [], "simple_kriging"
+    p.estimate()
+    sk = p.blocks.cell_data["grade"]
+    assert np.array_equal(np.isfinite(sk), ok) and not np.allclose(sk[ok], g[ok]), np.nanmean(sk)
+    assert abs(np.nanmean(sk) - np.nanmean(g)) < 0.02 * np.nanmean(g), (np.nanmean(sk), np.nanmean(g))
+    i = np.flatnonzero(ok)[::997]  # muestra de bloques: lo mismo que kriging simple directo (no cae en IDW)
+    assert np.allclose(sk[i], simple_kriging_3d(*p.comp, np.asarray(p.blocks.cell_centers().points)[i],
+                                                n_neighbors=24, **p.vario.kriging_kwargs()))
+    p.cfg["method"] = "kriging"
+    p.estimate()
+    assert np.array_equal(p.blocks.cell_data["grade"], g, equal_nan=True)
     vols = dict((u, v) for u, v, _ in p.volume_report())
     assert all(v > 0 for v in vols.values()), vols
     gt = p.grade_tonnage()

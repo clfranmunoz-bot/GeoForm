@@ -198,6 +198,13 @@ def layers(project):
                             edge_color=theme.SCENE_EDGE, line_width=0.4,
                             scalar_bar_args=sbar(f"P({project.cfg['element']} ≥ {project.sims[0]:g})"))
             out.append(("blocks:prob", "Modelos de bloques", f"Probabilidad SGS ≥ {project.sims[0]:g}", prob))
+        for c, _p in project.indicator_probs():  # kriging de indicadores, una capa por corte
+            def ind(c=c):
+                b = project.blocks.threshold(0.5, scalars="domain")
+                return dict(mesh=flip(b), scalars=f"prob_{c:g}", cmap="magma", clim=(0, 1), show_edges=True,
+                            edge_color=theme.SCENE_EDGE, line_width=0.4,
+                            scalar_bar_args=sbar(f"P({project.cfg['element']} ≥ {c:g})"))
+            out.append((f"blocks:ind:{c:g}", "Modelos de bloques", f"Probabilidad {project.cfg['element']} ≥ {c:g}", ind))
         out.append(("blocks", "Modelos de bloques", f"Kriging {project.cfg['element']} en {project.cfg['domain']}", blocks))
     return out
 
