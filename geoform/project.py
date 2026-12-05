@@ -55,6 +55,7 @@ DEFAULTS = {
     "indicator_cutoffs": [],       # kriging de indicadores: P(ley ≥ corte) por bloque, una por corte (vacío = no calcula)
     "sections": [],                # [{name, x, y, azimuth, width}] secciones guardadas del Perfil 2D (la activa es "section")
     "fault_filter": 3.0,           # m: descarta contactos de sondaje a menos de esto de una falla que los desplaza (0 = no)
+    "interpolant": "thin_plate", "interpolant_range": 0.0,  # RBF del modelo geológico: thin_plate | spheroidal (alcance m, 0 = auto)
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -149,7 +150,8 @@ class Project:
                               self.cfg["picks"], self.cfg["volumes"], self.units[len(self.strat) + len(self.cfg["intrusions"]):],
                               mesh_refinement=self.cfg["mesh_refinement"], drift=self.cfg["drift"],
                               anisotropy=self.cfg["anisotropy"], contacts=self.cfg["contacts"],
-                              fault_filter=self.cfg["fault_filter"]).build()
+                              fault_filter=self.cfg["fault_filter"],
+                              interpolant=self.cfg["interpolant"], interpolant_range=self.cfg["interpolant_range"]).build()
         self.blocks = self.vario = self.comp = self.all_comp = self.pit = self.xval = self.sims = None
         if estimate and self.assays:
             self.estimate()
@@ -550,6 +552,26 @@ def demo():
         with open(os.path.join(tmp, "sin_filtro.geoform"), "w", encoding="utf-8") as fh:
             json.dump({k: v for k, v in old.items() if k != "fault_filter"}, fh)
         assert Project.open(fh.name).cfg["fault_filter"] == 3.0
+    # interpolante esferoidal: el demo construye, acierta en sondajes como el thin-plate (96,8 % con celda 15; el
+    # esferoidal mide 96,9 %, umbral 90 %) y sus volúmenes quedan a < 3 % de los de `before` (medido: Veta −1,6 %, resto < 1 %).
+    # Con el valor por defecto (thin_plate) los volúmenes son los de `before` (assert de arriba, rtol 1e-9).
+    assert DEFAULTS["interpolant"] == "thin_plate" and DEFAULTS["interpolant_range"] == 0.0
+    e = demo_project()
+    e.cfg.update(cell=15.0, interpolant="spheroidal")
+    e.log = lambda *_: None
+    ve = e.load().build(estimate=False).model.volumes()
+    acc_e = e.validation()[0]
+    assert acc_e >= 0.90 and list(ve) == list(before), (acc_e, ve)
+    assert all(abs(ve[u] - v) < 0.03 * v for u, v in before.items()), ve
+    with tempfile.TemporaryDirectory() as tmp:  # guardar/abrir conserva las claves; un .geoform sin ellas toma el TPS
+        e.cfg["interpolant_range"] = 250.0
+        r = Project.open(e.save(os.path.join(tmp, "esf.geoform")))
+        assert (r.cfg["interpolant"], r.cfg["interpolant_range"]) == ("spheroidal", 250.0), r.cfg
+        with open(os.path.join(tmp, "sin_interp.geoform"), "w", encoding="utf-8") as fh:
+            json.dump({k: v for k, v in r.cfg.items() if k not in ("interpolant", "interpolant_range")}, fh)
+        assert (Project.open(fh.name).cfg["interpolant"], Project.open(fh.name).cfg["interpolant_range"]) == ("thin_plate", 0.0)
+    print(f"project: esferoidal acierto en sondajes {acc_e:.1%}; "
+          + ", ".join(f"{u} {ve[u] / v - 1:+.2%}" for u, v in before.items()))
     rep = p.report()
     assert "FALLAS" in rep and "Techo Sedimentario" in rep, rep
     print(f"project: OK  borde blando {nb} 30 m: ley media de bloques {np.nanmean(g):.3f} -> {soft_mean:.3f}\n"
