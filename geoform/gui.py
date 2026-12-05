@@ -180,7 +180,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.setIconSize(QtCore.QSize(18, 18))
         self.addToolBar(QtCore.Qt.TopToolBarArea, tb)
         logo = QtWidgets.QLabel()
-        logo.setPixmap(theme.icon("logo", theme.ACCENT, 24).pixmap(24, 24))
+        logo.setPixmap(theme.icon("logo", theme.HEADER_TEXT, 24).pixmap(24, 24))
         tb.addWidget(spacer(8))
         tb.addWidget(logo)
         tb.addWidget(QtWidgets.QLabel(" GeoForm", objectName="Brand"))
@@ -191,7 +191,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def btn(text, ic, fn, tip, primary=False):
             b = QtWidgets.QToolButton()
-            b.setIcon(theme.icon(ic, "#04201c" if primary else theme.TEXT2))
+            b.setIcon(theme.icon(ic, theme.ON_ACCENT if primary else theme.HEADER_TEXT2))
             b.setText(text)
             b.setToolTip(tip)
             b.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
@@ -223,11 +223,10 @@ class MainWindow(QtWidgets.QMainWindow):
         for text, ic, view in [("Planta", "plan", (180, 89.9)), ("Norte", "north", (0, 0.1)),
                                ("Este", "east", (90, 0.1)), ("3D", "iso", (225, 30))]:
             b = QtWidgets.QToolButton(objectName="Seg")
-            b.setIcon(theme.icon(ic))
+            b.setIcon(theme.icon(ic, theme.HEADER_TEXT2))
             b.setText(text)
             b.setToolTip(f"Vista {text}")
-            b.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-            b.clicked.connect(lambda _=False, v=view: self.set_view(v))
+            b.clicked.connect(lambda _=False, v=view: self.set_view(v))  # solo icono: «Recalcular» debe caber
             h.addWidget(b)
         tb.addWidget(seg)
         tb.addWidget(spacer(14))
@@ -240,6 +239,9 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(spacer(14))
         btn("Recalcular", "run", self.rebuild, "Recalcular modelo y estimación (F5)", primary=True)
         tb.addWidget(spacer(8))
+        ext = tb.findChild(QtWidgets.QToolButton, "qt_toolbar_ext_button")  # «más» si la banda no cabe
+        if ext:
+            ext.setIcon(theme.icon("more", theme.HEADER_TEXT, 14))
 
     def _build_props(self):
         w = QtWidgets.QWidget()

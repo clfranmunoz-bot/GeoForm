@@ -8,12 +8,12 @@ import numpy as np
 
 from . import theme
 
-PALETTE = ["#e9c46a", "#9b6dd6", "#4ea8de", "#e07a3f", "#ef4444", "#4ade80", "#2dd4bf", "#f472b6"]
+PALETTE = ["#d9b25f", "#8a63c9", "#3f8fc9", "#cf6b3a", "#d64545", "#3fa66a", "#1f9e94", "#d65a9a"]
 GRADE_CMAP = "turbo"
 DEFAULT_ON = ("solid:", "fault:", "holes:grade")  # capas visibles al abrir / render por defecto
 SOLID = dict(smooth_shading=True, split_sharp_edges=True, feature_angle=35, ambient=0.16, diffuse=0.88, specular=0.35, specular_power=28)
 _ZFLIP = np.diag([1.0, 1.0, -1.0, 1.0])
-LIGHT = False  # por defecto azul noche; "Fondo" alterna al gris azulado
+LIGHT = True  # por defecto casi blanca; "Fondo" alterna al azul noche
 
 
 def colors():
@@ -125,7 +125,7 @@ def layers(project):
             if project.model is not None:  # solo sobre el modelo, no en el margen del DEM
                 b = project.model.grid.bounds
                 lines = lines.clip_box((b[0], b[1], b[2], b[3], -1e5, 1e5), invert=False)
-            return dict(mesh=lines.translate((0, 0, 1.5), inplace=False), color="#0b1016", line_width=1.4, opacity=0.7)
+            return dict(mesh=lines.translate((0, 0, 1.5), inplace=False), color=theme.SCENE_EDGE, line_width=1.4, opacity=0.7)
         out.append(("topo:contours", "Topografía", "Curvas de nivel (10 m)", contours))
 
     cmap_lith = ListedColormap([unit_color(project, u) for u in project.units])
@@ -177,25 +177,25 @@ def layers(project):
     if getattr(project, "pit", None) is not None:
         from .pit import pit_shell
         out.append(("pit", "Planificación minera", "Pit óptimo", lambda: dict(
-            mesh=flip(pit_shell(project.pit[0])), color="#cbd5e1", opacity=0.55, show_edges=True,
+            mesh=flip(pit_shell(project.pit[0])), color="#94a3b8", opacity=0.55, show_edges=True,
             edge_color="#475569", line_width=0.3, **SOLID)))
     if project.blocks is not None:
         def blocks():
             b = project.blocks.threshold(0.5, scalars="domain")
             return dict(mesh=flip(b), scalars="grade", cmap=GRADE_CMAP, clim=grade_clim(project),
-                        show_edges=True, edge_color="#0d1117", line_width=0.4, show_scalar_bar=False)
+                        show_edges=True, edge_color=theme.SCENE_EDGE, line_width=0.4, show_scalar_bar=False)
         def classes():
             from matplotlib.colors import ListedColormap
             b = project.blocks.threshold(0.5, scalars="domain")
             return dict(mesh=flip(b), scalars="class", cmap=ListedColormap(["#22c55e", "#f59e0b", "#ef4444"]),
-                        clim=(0.5, 3.5), show_edges=True, edge_color="#0d1117", line_width=0.4,
+                        clim=(0.5, 3.5), show_edges=True, edge_color=theme.SCENE_EDGE, line_width=0.4,
                         scalar_bar_args={**sbar("1 Medido · 2 Indicado · 3 Inferido"), "n_labels": 3, "fmt": "%.0f"})
         out.append(("blocks:class", "Modelos de bloques", "Clasificación de recursos", classes))
         if "prob" in project.blocks.cell_data:
             def prob():
                 b = project.blocks.threshold(0.5, scalars="domain")
                 return dict(mesh=flip(b), scalars="prob", cmap="magma", clim=(0, 1), show_edges=True,
-                            edge_color="#0d1117", line_width=0.4,
+                            edge_color=theme.SCENE_EDGE, line_width=0.4,
                             scalar_bar_args=sbar(f"P({project.cfg['element']} ≥ {project.sims[0]:g})"))
             out.append(("blocks:prob", "Modelos de bloques", f"Probabilidad SGS ≥ {project.sims[0]:g}", prob))
         out.append(("blocks", "Modelos de bloques", f"Kriging {project.cfg['element']} en {project.cfg['domain']}", blocks))
@@ -256,13 +256,19 @@ def set_view(plotter, project, azimuth=225.0, elevation=30.0, zoom=1.0):
 
 
 def decorate(plotter, project, zscale=1.0):
+    import pyvista as pv
+
     c = colors()
     plotter.set_background(c["bg"][0], top=c["bg"][1])
     b = list(plotter.bounds)
     b[4], b[5] = b[4] / zscale, b[5] / zscale  # etiquetas en cotas reales con exageración vertical
-    plotter.show_grid(xtitle="East (X)", ytitle="North (Y)", ztitle="Elev (Z)", color=c["grid"],
-                      font_family="arial", font_size=10, fmt="%.0f", n_xlabels=5, n_ylabels=5, n_zlabels=4,
-                      axes_ranges=b)
+    grid = plotter.show_grid(xtitle="East (X)", ytitle="North (Y)", ztitle="Elev (Z)", color=c["grid"],
+                             font_family="arial", font_size=10, fmt="%.0f", n_xlabels=5, n_ylabels=5, n_zlabels=4,
+                             axes_ranges=b)
+    rgb = pv.Color(c["text"]).float_rgb  # rótulos en color de texto: el gris de la grilla no se lee sobre blanco
+    for i in range(3):
+        grid.GetTitleTextProperty(i).SetColor(rgb)
+        grid.GetLabelTextProperty(i).SetColor(rgb)
     plotter.add_axes(color=c["text"], line_width=2)
     plotter.enable_anti_aliasing("fxaa")  # ssaa renderiza 4x: muy lento al rotar
 

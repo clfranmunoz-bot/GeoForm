@@ -32,12 +32,12 @@ def draw_correlation(fig, project, holes, by_elevation=False, max_depth=None):
         sgn, off = (-1, z0) if by_elevation else (1, 0.0)  # eje y: profundidad o cota
         y = lambda d: off + sgn * d  # noqa: E731
         for f, t, l in lith:  # columna litológica (0..1 del eje x)
-            c = scene.unit_color(project, l) if l in project.units else "#9ca3af"
+            c = scene.unit_color(project, l) if l in project.units else theme.TEXT3
             ax.fill_between([0, 0.32], y(f), y(t), color=c, lw=0)
-            ax.plot([0, 0.32], [y(f)] * 2, color="#0d1117", lw=0.6)
+            ax.plot([0, 0.32], [y(f)] * 2, color=theme.TEXT, lw=0.6)
             if t - f >= 6:
                 ax.text(0.16, y((f + t) / 2), f"{l}\n{t - f:.1f}", ha="center", va="center", fontsize=7,
-                        color="#0d1117")
+                        color=theme.TEXT)
         if assays:
             a = np.array(assays, float)
             w = 0.3 * np.clip(a[:, 2] / vmax, 0, 1)  # barras de ley (0.36..0.66)
