@@ -1037,12 +1037,35 @@ class MainWindow(QtWidgets.QMainWindow):
     def export(self):
         if self.project is None or self.project.model is None:
             return
+        menu = QtWidgets.QMenu(self)  # todo a una carpeta (lo de siempre) o el informe técnico
+        folder = menu.addAction("Todo a una carpeta (DXF / OBJ / bloques CSV / reporte TXT)…")
+        menu.addAction("Informe PDF…", lambda: self._export_report("pdf"))
+        menu.addAction("Informe HTML…", lambda: self._export_report("html"))
+        if menu.exec(QtGui.QCursor.pos()) is not folder:
+            return
         out = QtWidgets.QFileDialog.getExistingDirectory(self, "Carpeta de exportación")
         if out:
             from .export import export_all
 
             for f in export_all(self.project, out):
                 self.log(f"Exportado: {f}")
+
+    def _export_report(self, ext):
+        """Informe técnico del proyecto en PDF o HTML (report_doc)."""
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, f"Informe {ext.upper()}", f"informe.{ext}",
+                                                        f"{ext.upper()} (*.{ext})")
+        if not path:
+            return
+        from . import report_doc
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            (report_doc.export_pdf if ext == "pdf" else report_doc.export_html)(self.project, path)
+            self.log(f"Informe exportado: {path}")
+        except Exception as e:  # p. ej. el PDF abierto en otro programa: avisar sin cerrar la app
+            QtWidgets.QMessageBox.critical(self, "GeoForm", f"No se pudo escribir el informe: {e}")
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
 
     def _export_mesh(self, key):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Exportar malla", key.replace(":", "_"),
