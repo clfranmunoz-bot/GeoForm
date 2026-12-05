@@ -22,7 +22,8 @@ def colors():
 
 def sbar(title):
     """Leyenda de color sobria, a la derecha, en la paleta del tema."""
-    return {"title": title + "\n", "vertical": True, "position_x": 0.91, "position_y": 0.22, "width": 0.028,
+    # tope en 0.64 (antes 0.78): el título no choca con los ejes de orientación en visores bajos
+    return {"title": title + "\n", "vertical": True, "position_x": 0.91, "position_y": 0.08, "width": 0.028,
             "height": 0.56, "n_labels": 6, "fmt": "%.2f", "color": colors()["text"], "font_family": "arial",
             "title_font_size": 15, "label_font_size": 12, "shadow": False, "bold": False}
 

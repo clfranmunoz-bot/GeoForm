@@ -64,7 +64,8 @@ ICONS = {
     "report": '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/>',
     "target": '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
     "scene": '<path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 7v10l10 5 10-5V7"/>',
-    "more": '<path d="M13 17l5-5-5-5M6 17l5-5-5-5"/>',
+    "contrast": '<circle cx="12" cy="12" r="10"/><path d="M12 18a6 6 0 0 0 0-12v12z"/>',
+    "more":'<path d="M13 17l5-5-5-5M6 17l5-5-5-5"/>',
     "logo": '<path d="M12 2l9 5v10l-9 5-9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/><path d="M7.5 9.5l9-5"/>',
 }
 
@@ -100,24 +101,45 @@ QLabel#Muted, QLabel#SectionTitle {{ color: {TEXT2}; }}
 QLabel#SectionTitle {{ font-size: 8pt; font-weight: 600; letter-spacing: 1.2px; padding-top: 10px; }}
 QLabel#PropTitle {{ font-size: 12pt; font-weight: 600; }}
 
-QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 5px 9px; color: {TEXT}; }}
+QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 4px 8px; color: {TEXT}; }}
 QToolButton:hover {{ background: {BG3}; }}
 QToolButton:pressed, QToolButton:checked {{ background: {BG3}; border-color: {BORDER}; }}
 
-QToolBar#Header {{ background: {HEADER_BG}; border: none; padding: 6px 4px; spacing: 2px; }}
+QToolBar#Header {{ background: {HEADER_BG}; border: none; padding: 5px 4px; spacing: 2px; }}
+QToolBar#Header::separator {{ background: {HEADER_BORDER}; width: 1px; margin: 6px 10px; }}
 QToolBar#Header QLabel#Brand {{ color: {HEADER_TEXT}; font-size: 13pt; font-weight: 600; letter-spacing: 0.5px; }}
-QToolBar#Header QLabel#ProjectChip {{ background: {HEADER_BG2}; border: 1px solid {HEADER_BORDER}; border-radius: 11px;
+QToolBar#Header QLabel#ProjectChip {{ background: {HEADER_BG2}; border: 1px solid {HEADER_BORDER}; border-radius: 4px;
     padding: 2px 10px; color: {HEADER_TEXT2}; font-size: 9pt; }}
 QToolBar#Header QLabel#Muted {{ color: {HEADER_TEXT2}; }}
 QToolBar#Header QToolButton {{ color: {HEADER_TEXT}; }}
 QToolBar#Header QToolButton:hover, QToolBar#Header QToolButton:pressed {{ background: {HEADER_HOVER}; border-color: {HEADER_HOVER}; }}
 QToolBar#Header QToolButton#Primary {{ background: {ACCENT}; color: {ON_ACCENT}; font-weight: 600; }}
 QToolBar#Header QToolButton#Primary:hover, QToolBar#Header QToolButton#Primary:pressed {{ background: {ACCENT_D}; border-color: {ACCENT_D}; }}
-QToolBar#Header QToolButton#Seg {{ border-radius: 0; padding: 5px 10px; color: {HEADER_TEXT2}; }}
-QToolBar#Header QToolButton#Seg:hover {{ color: {HEADER_TEXT}; }}
-QToolBar#Header QFrame#SegGroup {{ background: {HEADER_BG2}; border: 1px solid {HEADER_BORDER}; border-radius: 8px; }}
 QToolBar#Header QToolButton#qt_toolbar_ext_button {{ padding: 0; border-radius: 4px; }}
 QToolBar#Header QDoubleSpinBox {{ background: {HEADER_BG2}; border-color: {HEADER_BORDER}; color: {HEADER_TEXT}; }}
+
+QFrame#SceneBar {{ background: {BG1}; border-bottom: 1px solid {BORDER}; }}
+QFrame#SceneBar QToolButton {{ padding: 3px 7px; color: {TEXT2}; }}
+QFrame#SceneBar QToolButton:hover {{ color: {TEXT}; }}
+QFrame#SegGroup {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 4px; }}
+QFrame#SegGroup QToolButton#Seg {{ border-radius: 0; border: none; border-right: 1px solid {BORDER}; padding: 3px 7px; }}
+QFrame#VSep {{ background: {BORDER}; }}
+QFrame#SceneBar QComboBox, QFrame#SceneBar QDoubleSpinBox {{ padding: 2px 6px; }}
+
+QFrame#PanelHeader {{ background: {HEADER_BG}; min-height: 26px; }}
+QFrame#PanelHeader QLabel#PanelTitle {{ color: {HEADER_TEXT}; font-size: 8pt; font-weight: 600; letter-spacing: 1.2px; }}
+QFrame#PanelHeader QLineEdit {{ background: {HEADER_BG2}; border: 1px solid {HEADER_BORDER}; color: {HEADER_TEXT};
+    padding: 2px 6px; font-size: 9pt; }}
+QFrame#PanelHeader QLineEdit:focus {{ border-color: {ACCENT}; }}
+QFrame#PanelHeader QToolButton {{ color: {HEADER_TEXT2}; padding: 2px 8px; font-size: 9pt; }}
+QFrame#PanelHeader QToolButton:hover {{ background: {HEADER_HOVER}; color: {HEADER_TEXT}; }}
+QFrame#PanelHeader QToolButton:checked {{ background: {ACCENT}; border-color: {ACCENT}; color: {ON_ACCENT}; }}
+QFrame#LayerHead {{ background: {BG2}; border-bottom: 1px solid {BORDER}; }}
+QLabel#ColHead {{ color: {TEXT2}; font-size: 8pt; font-weight: 600; padding: 4px 0; }}
+QListWidget#Layers::item {{ padding: 0; border-radius: 0; border-bottom: 1px solid {BG2}; }}
+QListWidget#Layers QComboBox {{ padding: 1px 6px; }}
+QWidget#PropsBody {{ background: {BG1}; }}
+QSplitter::handle {{ background: {BORDER}; width: 1px; }}
 
 QDockWidget::title {{ background: {BG1}; color: {TEXT2}; padding: 9px 12px; text-transform: uppercase;
                      font-size: 8pt; font-weight: 600; letter-spacing: 1.2px; border-bottom: 1px solid {BORDER}; }}
@@ -131,7 +153,7 @@ QMainWindow::separator:hover {{ background: {ACCENT}; }}
 
 QTreeWidget, QListWidget, QTableWidget, QPlainTextEdit {{ background: {BG1}; border: none; outline: 0;
     selection-background-color: {BG3}; selection-color: {TEXT}; }}
-QTreeWidget::item, QListWidget::item {{ padding: 4px 2px; border-radius: 6px; }}
+QTreeWidget::item, QListWidget::item {{ padding: 2px 2px; border-radius: 0; }}
 QTreeWidget::item:hover, QListWidget::item:hover {{ background: {BG2}; }}
 QTreeWidget::item:selected, QListWidget::item:selected {{ background: {BG3}; color: {TEXT}; }}
 QTreeWidget::branch {{ background: transparent; }}
@@ -139,25 +161,26 @@ QPlainTextEdit#Console {{ font-family: {MONO}; font-size: 9pt; color: {TEXT2}; p
 
 QTabWidget::pane {{ border: none; background: {BG0}; }}
 QTabBar {{ background: {BG0}; }}
-QTabBar::tab {{ background: transparent; color: {TEXT2}; padding: 9px 18px; margin: 6px 2px 0 2px;
-                border-bottom: 2px solid transparent; font-weight: 500; }}
-QTabBar::tab:hover {{ color: {TEXT}; }}
-QTabBar::tab:selected {{ color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
+QTabBar::tab {{ background: transparent; color: {TEXT2}; padding: 6px 14px; margin: 4px 0 0 0;
+                border: 1px solid transparent; border-top: 2px solid transparent; border-bottom: none; font-weight: 500; }}
+QTabBar::tab:hover {{ color: {TEXT}; background: {BG2}; }}
+QTabBar::tab:selected {{ color: {TEXT}; background: {BG1}; border-color: {BORDER}; border-top: 2px solid {ACCENT};
+                         border-bottom: none; }}
 
-QPushButton {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 7px; padding: 6px 14px; }}
+QPushButton {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 4px; padding: 5px 12px; }}
 QPushButton:hover {{ background: {BG3}; border-color: {TEXT3}; }}
 QPushButton#Primary {{ background: {ACCENT}; border-color: {ACCENT}; color: {ON_ACCENT}; font-weight: 600; }}
 QPushButton#Primary:hover {{ background: {ACCENT_D}; border-color: {ACCENT_D}; }}
-QPushButton#Swatch {{ border-radius: 6px; padding: 0; border: 1px solid rgba(0,0,0,0.18); }}
-QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 7px;
-    padding: 5px 8px; selection-background-color: {ACCENT}; selection-color: {ON_ACCENT}; }}
+QPushButton#Swatch {{ border-radius: 2px; padding: 0; border: 1px solid rgba(0,0,0,0.18); }}
+QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 4px;
+    padding: 4px 8px; selection-background-color: {ACCENT}; selection-color: {ON_ACCENT}; }}
 QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus {{ border-color: {ACCENT}; }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView {{ background: {BG2}; border: 1px solid {BORDER}; selection-background-color: {BG3}; selection-color: {TEXT}; }}
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button, QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: none; }}
 
 QCheckBox {{ spacing: 8px; }}
-QCheckBox::indicator, QTreeWidget::indicator, QListWidget::indicator {{ width: 15px; height: 15px; border-radius: 4px; border: 1px solid {TEXT3}; background: {BG2}; }}
+QCheckBox::indicator, QTreeWidget::indicator, QListWidget::indicator {{ width: 14px; height: 14px; border-radius: 3px; border: 1px solid {TEXT3}; background: {BG2}; }}
 QCheckBox::indicator:checked, QTreeWidget::indicator:checked, QListWidget::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT};
     image: url({CHECK}); }}
 
@@ -173,12 +196,12 @@ QScrollBar::handle:horizontal {{ background: {BORDER}; border-radius: 4px; min-w
 QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background: none; border: none; width: 0; height: 0; }}
 
 QHeaderView::section {{ background: {BG2}; color: {TEXT2}; border: none; border-bottom: 1px solid {BORDER};
-                        padding: 7px 10px; font-size: 8pt; font-weight: 600; letter-spacing: 0.8px; }}
+                        padding: 5px 8px; font-size: 8pt; font-weight: 600; letter-spacing: 0.8px; }}
 QTableWidget {{ gridline-color: {BORDER}; }}
-QTableWidget::item {{ padding: 4px 10px; border-bottom: 1px solid {BORDER}; }}
+QTableWidget::item {{ padding: 2px 8px; border-bottom: 1px solid {BORDER}; }}
 
-QFrame#Card {{ background: {BG1}; border: 1px solid {BORDER}; border-radius: 12px; }}
-QLabel#KpiValue {{ font-size: 20pt; font-weight: 600; }}
+QFrame#Card {{ background: {BG1}; border: 1px solid {BORDER}; border-radius: 4px; }}
+QLabel#KpiValue {{ font-size: 17pt; font-weight: 600; }}
 QLabel#KpiLabel {{ color: {TEXT2}; font-size: 8pt; font-weight: 600; letter-spacing: 1px; }}
 QLabel#KpiSub {{ color: {TEXT3}; font-size: 9pt; }}
 
@@ -189,10 +212,10 @@ QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
 
 QStatusBar {{ background: {BG1}; border-top: 1px solid {BORDER}; color: {TEXT2}; }}
 QStatusBar QLabel {{ color: {TEXT2}; padding: 0 10px; font-size: 9pt; }}
-QMenu {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 8px; padding: 4px; }}
-QMenu::item {{ padding: 6px 18px; border-radius: 5px; }}
+QMenu {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 4px; padding: 4px; }}
+QMenu::item {{ padding: 5px 18px; border-radius: 2px; }}
 QMenu::item:selected {{ background: {BG3}; color: {TEXT}; }}
-QToolTip {{ background: {BG2}; color: {TEXT}; border: 1px solid {BORDER}; padding: 5px 8px; border-radius: 6px; }}
+QToolTip {{ background: {BG2}; color: {TEXT}; border: 1px solid {BORDER}; padding: 5px 8px; border-radius: 4px; }}
 QMessageBox {{ background: {BG1}; }}
 """
 

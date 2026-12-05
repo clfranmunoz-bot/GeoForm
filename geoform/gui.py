@@ -1,4 +1,5 @@
-"""GUI de GeoForm: árbol de proyecto | escena 3D | capas | inspector.
+"""GUI de GeoForm: árbol de proyecto (alto completo) | escena 3D con su franja de herramientas,
+y abajo capas | propiedades.
 
 Pestañas centrales: Escena 3D, Perfil 2D, Variograma, Recursos. El cálculo del modelo
 corre en un hilo aparte (QThread) con un velo de progreso sobre el área central.
@@ -115,7 +116,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.setDocumentMode(True)
         self.tabs.setIconSize(QtCore.QSize(16, 16))
         self.plotter = QtInteractor(self)
-        self.tabs.addTab(self.plotter, theme.icon("scene"), "Escena 3D")
+        self.scene_tab = QtWidgets.QWidget()  # franja de herramientas + visor 3D
+        sv = QtWidgets.QVBoxLayout(self.scene_tab)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.setSpacing(0)
+        sv.addWidget(self._build_scene_bar())
+        sv.addWidget(self.plotter, 1)
+        self.tabs.addTab(self.scene_tab, theme.icon("scene"), "Escena 3D")
         from .section2d import SectionView
         self.section = SectionView(self)
         self.tabs.addTab(self.section, theme.icon("section"), "Perfil 2D")
@@ -125,9 +132,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.addTab(self.correlation, theme.icon("drill"), "Correlación")
         self.vario_tab = QtWidgets.QWidget()
         QtWidgets.QVBoxLayout(self.vario_tab).setContentsMargins(20, 16, 20, 16)
-        self.tabs.addTab(self.vario_tab, theme.icon("vario"), "Variograma")
+        # con desplazamiento: su alto mínimo (~720 px) no debe aplastar la banda de capas
+        self.tabs.addTab(QtWidgets.QScrollArea(widget=self.vario_tab, widgetResizable=True,
+                                               frameShape=QtWidgets.QFrame.NoFrame), theme.icon("vario"), "Variograma")
         self.stats = StatsView(self)
-        self.tabs.addTab(self.stats, theme.icon("report"), "Estadística")
+        # ancho mínimo ~1090 px tras calcular: con desplazamiento la ventana cabe en 1280 px
+        self.tabs.addTab(QtWidgets.QScrollArea(widget=self.stats, widgetResizable=True,
+                                               frameShape=QtWidgets.QFrame.NoFrame), theme.icon("report"), "Estadística")
         self.report_tab = QtWidgets.QScrollArea(widgetResizable=True, frameShape=QtWidgets.QFrame.NoFrame)
         self.tabs.addTab(self.report_tab, theme.icon("report"), "Recursos")
         self.setCentralWidget(self.tabs)
@@ -142,17 +153,50 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tree.itemChanged.connect(self._tree_toggled)
         self.tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_menu)
-        self._dock("Proyecto", self.tree, QtCore.Qt.LeftDockWidgetArea).setMinimumWidth(290)
+        self.tree_filter = QtWidgets.QLineEdit(placeholderText="Filtrar…", clearButtonEnabled=True)
+        self.tree_filter.textChanged.connect(self._filter_tree)
+        left = QtWidgets.QWidget()
+        lv = QtWidgets.QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lv.setSpacing(0)
+        lv.addWidget(self._panel_header("Proyecto", self.tree_filter))
+        lv.addWidget(self.tree, 1)
+        self._dock("Proyecto", left, QtCore.Qt.LeftDockWidgetArea).setMinimumWidth(260)
+        self.setCorner(QtCore.Qt.BottomLeftCorner, QtCore.Qt.LeftDockWidgetArea)  # el árbol baja hasta el fondo
 
-        # capas visibles + consola (pestañas en el panel inferior)
-        self.shape_list = QtWidgets.QListWidget()
-        d_layers = self._dock("Capas", self.shape_list, QtCore.Qt.BottomDockWidgetArea)
+        # banda inferior: capas (o consola) | propiedades de la capa elegida
+        self.shape_list = QtWidgets.QListWidget(objectName="Layers")
+        self.shape_list.currentItemChanged.connect(
+            lambda it, _prev: it is not None and it.data(QtCore.Qt.UserRole) and self._show_props(it.data(QtCore.Qt.UserRole)))
         self.console = QtWidgets.QPlainTextEdit(readOnly=True, objectName="Console")
-        d_console = self._dock("Consola", self.console, QtCore.Qt.BottomDockWidgetArea)
-        self.tabifyDockWidget(d_layers, d_console)
-        d_layers.raise_()
-
-        self._dock("Inspector", self._build_props(), QtCore.Qt.RightDockWidgetArea).setMinimumWidth(290)
+        stack = QtWidgets.QStackedWidget()
+        layers = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(layers)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self._layer_row(None, [QtWidgets.QLabel(t, objectName="ColHead") for t in
+                                             ("", "Capa", "Color", "Estilo", "Sombreado", "Opacidad")]))
+        lay.addWidget(self.shape_list, 1)
+        stack.addWidget(layers)
+        stack.addWidget(self.console)
+        cons_btn = QtWidgets.QToolButton(text="Consola", checkable=True, objectName="HeaderToggle")
+        cons_btn.setToolTip("Ver el registro de cálculo en lugar de las capas")
+        cons_btn.toggled.connect(lambda c: stack.setCurrentIndex(int(c)))
+        bl = QtWidgets.QWidget()
+        bv = QtWidgets.QVBoxLayout(bl)
+        bv.setContentsMargins(0, 0, 0, 0)
+        bv.setSpacing(0)
+        bv.addWidget(self._panel_header("Capas", cons_btn))
+        bv.addWidget(stack, 1)
+        split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        split.addWidget(bl)
+        split.addWidget(self._build_props())
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
+        split.setSizes([900, 320])
+        d_layers = self._dock("Capas", split, QtCore.Qt.BottomDockWidgetArea)
+        # las capas solo importan en la escena 3D: las demás pestañas usan todo el alto
+        self.tabs.currentChanged.connect(lambda i: d_layers.setVisible(i == 0))
 
         self._build_toolbar()
         self.zlabel = QtWidgets.QLabel("Z ×1.0")
@@ -168,11 +212,40 @@ class MainWindow(QtWidgets.QMainWindow):
     # -- construcción de la UI ------------------------------------------------------
     def _dock(self, title, widget, area):
         d = QtWidgets.QDockWidget(title, self)
-        d.setFeatures(QtWidgets.QDockWidget.DockWidgetMovable)
+        d.setFeatures(QtWidgets.QDockWidget.NoDockWidgetFeatures)
+        d.setTitleBarWidget(QtWidgets.QWidget())  # cada panel trae su propio encabezado
         d.setWidget(widget)
         d.setObjectName(title)
         self.addDockWidget(area, d)
         return d
+
+    @staticmethod
+    def _panel_header(title, *widgets):
+        """Franja oscura plana con el título del panel y controles a la derecha."""
+        f = QtWidgets.QFrame(objectName="PanelHeader")
+        f.setFixedHeight(34)  # mismo alto con o sin controles: las franjas vecinas quedan alineadas
+        h = QtWidgets.QHBoxLayout(f)
+        h.setContentsMargins(12, 4, 6, 4)
+        h.setSpacing(8)
+        h.addWidget(QtWidgets.QLabel(title.upper(), objectName="PanelTitle"))
+        h.addStretch()
+        for w in widgets:
+            h.addWidget(w)
+        return f
+
+    LAYER_COLS = (18, 190, 44, 140, 90, 130)  # visible, capa, color, estilo, sombreado, opacidad
+
+    def _layer_row(self, row, cells):
+        """Fila de la lista de capas con columnas de ancho fijo (encabezado o capa)."""
+        row = row or QtWidgets.QFrame(objectName="LayerHead")
+        h = QtWidgets.QHBoxLayout(row)
+        h.setContentsMargins(10, 1, 10, 1)
+        h.setSpacing(10)
+        for w, cw in zip(cells, self.LAYER_COLS):
+            w.setFixedWidth(cw)
+            h.addWidget(w)
+        h.addStretch()
+        return row
 
     def _build_toolbar(self):
         tb = QtWidgets.QToolBar("Header", objectName="Header")
@@ -187,7 +260,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(spacer(12))
         self.chip = QtWidgets.QLabel("", objectName="ProjectChip")
         tb.addWidget(self.chip)
-        tb.addWidget(spacer(20))
+        tb.addWidget(spacer(16))
 
         def btn(text, ic, fn, tip, primary=False):
             b = QtWidgets.QToolButton()
@@ -203,12 +276,11 @@ class MainWindow(QtWidgets.QMainWindow):
         btn("Nuevo", "new", self.new_project, "Nuevo proyecto desde CSV")
         btn("Abrir", "open", self.open_project, "Abrir proyecto .geoform (Ctrl+O)")
         btn("Guardar", "save", self.save_project, "Guardar proyecto (Ctrl+S)")
+        tb.addSeparator()
         btn("Parámetros", "params", self.edit_parameters, "Estratigrafía, fallas, dominio y grillas")
         btn("Validación", "drill", self.show_validation, "Validación de sondajes: solapes, huecos, sondajes sin "
             "collar o sin survey, collars duplicados, profundidades > max_depth")
         btn("Exportar", "export", self.export, "DXF / OBJ / block model CSV / reporte")
-        btn("Captura", "camera", self.screenshot, "Guardar la vista 3D como PNG")
-        btn("Fondo", "iso", self._toggle_bg, "Alternar escena clara / oscura")
         QtGui.QShortcut(QtGui.QKeySequence.Open, self, self.open_project)
         QtGui.QShortcut(QtGui.QKeySequence.Save, self, self.save_project)
         QtGui.QShortcut(QtGui.QKeySequence("F5"), self, self.rebuild)
@@ -216,61 +288,106 @@ class MainWindow(QtWidgets.QMainWindow):
         stretch = QtWidgets.QWidget()
         stretch.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
         tb.addWidget(stretch)
-        seg = QtWidgets.QFrame(objectName="SegGroup")
-        h = QtWidgets.QHBoxLayout(seg)
-        h.setContentsMargins(2, 2, 2, 2)
-        h.setSpacing(0)
-        for text, ic, view in [("Planta", "plan", (180, 89.9)), ("Norte", "north", (0, 0.1)),
-                               ("Este", "east", (90, 0.1)), ("3D", "iso", (225, 30))]:
-            b = QtWidgets.QToolButton(objectName="Seg")
-            b.setIcon(theme.icon(ic, theme.HEADER_TEXT2))
-            b.setText(text)
-            b.setToolTip(f"Vista {text}")
-            b.clicked.connect(lambda _=False, v=view: self.set_view(v))  # solo icono: «Recalcular» debe caber
-            h.addWidget(b)
-        tb.addWidget(seg)
-        tb.addWidget(spacer(14))
-        tb.addWidget(QtWidgets.QLabel("Z ×", objectName="Muted"))
-        self.zscale = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=5.0, singleStep=0.5, value=1.0, decimals=1)
-        self.zscale.setFixedWidth(52)
-        self.zscale.setToolTip("Exageración vertical")
-        self.zscale.valueChanged.connect(self._set_zscale)
-        tb.addWidget(self.zscale)
-        tb.addWidget(spacer(14))
         btn("Recalcular", "run", self.rebuild, "Recalcular modelo y estimación (F5)", primary=True)
         tb.addWidget(spacer(8))
-        ext = tb.findChild(QtWidgets.QToolButton, "qt_toolbar_ext_button")  # «más» si la banda no cabe
-        if ext:
-            ext.setIcon(theme.icon("more", theme.HEADER_TEXT, 14))
+
+    def _build_scene_bar(self):
+        """Franja de una fila sobre el visor 3D: vistas, Z ×, fondo, captura y corte."""
+        bar = QtWidgets.QFrame(objectName="SceneBar")
+        h = QtWidgets.QHBoxLayout(bar)
+        h.setContentsMargins(8, 3, 8, 3)
+        h.setSpacing(4)
+
+        def tool(text, ic, fn, tip):
+            b = QtWidgets.QToolButton(text=text, toolTip=tip)
+            b.setIcon(theme.icon(ic))
+            b.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+            b.clicked.connect(fn)
+            return b
+
+        def sep():
+            s = QtWidgets.QFrame(objectName="VSep")
+            s.setFixedSize(1, 20)
+            return s
+
+        seg = QtWidgets.QFrame(objectName="SegGroup")
+        sh = QtWidgets.QHBoxLayout(seg)
+        sh.setContentsMargins(1, 1, 1, 1)
+        sh.setSpacing(0)
+        for text, ic, view in [("Planta", "plan", (180, 89.9)), ("Norte", "north", (0, 0.1)),
+                               ("Este", "east", (90, 0.1)), ("3D", "iso", (225, 30))]:
+            b = tool(text, ic, lambda _=False, v=view: self.set_view(v), f"Vista {text}")
+            b.setObjectName("Seg")
+            sh.addWidget(b)
+        b.setStyleSheet("border-right: none;")  # el marco del grupo ya cierra el último
+        h.addWidget(seg)
+        h.addSpacing(6)
+        h.addWidget(QtWidgets.QLabel("Z ×", objectName="Muted"))
+        self.zscale = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=5.0, singleStep=0.5, value=1.0, decimals=1)
+        self.zscale.setFixedWidth(48)
+        self.zscale.setToolTip("Exageración vertical")
+        self.zscale.valueChanged.connect(self._set_zscale)
+        h.addWidget(self.zscale)
+        h.addWidget(tool("Fondo", "contrast", self._toggle_bg, "Alternar escena clara / oscura"))
+        h.addWidget(tool("Captura", "camera", self.screenshot, "Guardar la vista 3D como PNG"))
+        h.addWidget(sep())
+        h.addSpacing(4)
+        self.slice_on = QtWidgets.QCheckBox("Corte")
+        self.slice_on.setToolTip("Cortar la escena con un plano")
+        self.slice_on.toggled.connect(self._apply_slicer)
+        h.addWidget(self.slice_on)
+        self.slice_dir = QtWidgets.QComboBox()  # el orden de los ítems lo usan _apply_slicer y section2d
+        self.slice_dir.addItems(["Norte-Sur (Y)", "Este-Oeste (X)", "Horizontal (Z)", "Perfil 2D (azimut)"])
+        self.slice_dir.setToolTip("Orientación del corte. La sección del Perfil 2D admite cualquier azimut; "
+                                  "se define en esa pestaña")
+        self.slice_dir.currentIndexChanged.connect(self._apply_slicer)
+        h.addWidget(self.slice_dir)
+        self.slice_pos = QtWidgets.QSlider(QtCore.Qt.Horizontal, minimum=0, maximum=100, value=50)
+        self.slice_pos.setToolTip("Posición del corte")
+        self.slice_pos.setMinimumWidth(70)
+        self.slice_pos.setMaximumWidth(200)
+        self.slice_pos.sliderReleased.connect(self._apply_slicer)
+        h.addWidget(self.slice_pos, 1)
+        self.slice_flip = QtWidgets.QCheckBox("Invertir")
+        self.slice_flip.setToolTip("Invertir el lado que se quita")
+        self.slice_flip.toggled.connect(self._apply_slicer)
+        h.addWidget(self.slice_flip)
+        h.addStretch()
+        return bar
 
     def _build_props(self):
         w = QtWidgets.QWidget()
-        f = QtWidgets.QFormLayout(w)
-        f.setContentsMargins(16, 8, 16, 12)
-        f.setVerticalSpacing(10)
-        f.addRow(QtWidgets.QLabel("SELECCIÓN", objectName="SectionTitle"))
+        v = QtWidgets.QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+        v.addWidget(self._panel_header("Propiedades"))
+        body = QtWidgets.QWidget(objectName="PropsBody")
+        b = QtWidgets.QVBoxLayout(body)
+        b.setContentsMargins(14, 10, 14, 10)
+        b.setSpacing(6)
         self.prop_title = QtWidgets.QLabel("Ninguna capa", objectName="PropTitle")
-        f.addRow(self.prop_title)
-        self.prop_info = QtWidgets.QLabel("Marca una capa del proyecto para ver sus propiedades.", objectName="Muted")
+        b.addWidget(self.prop_title)
+        self.prop_info = QtWidgets.QLabel("Elige una capa en la lista o en el proyecto para ver sus propiedades.",
+                                          objectName="Muted")
         self.prop_info.setWordWrap(True)
-        f.addRow(self.prop_info)
-        f.addRow(QtWidgets.QLabel("SLICER", objectName="SectionTitle"))
-        self.slice_on = QtWidgets.QCheckBox("Activar corte")
-        self.slice_on.toggled.connect(self._apply_slicer)
-        f.addRow(self.slice_on)
-        self.slice_dir = QtWidgets.QComboBox()
-        self.slice_dir.addItems(["Norte-Sur (corte en Y)", "Este-Oeste (corte en X)", "Horizontal (Z)",
-                                 "Sección del Perfil 2D (punto + azimut)"])
-        self.slice_dir.setToolTip("La sección del Perfil 2D admite cualquier azimut; se define en esa pestaña")
-        self.slice_dir.currentIndexChanged.connect(self._apply_slicer)
-        f.addRow("Orientación", self.slice_dir)
-        self.slice_pos = QtWidgets.QSlider(QtCore.Qt.Horizontal, minimum=0, maximum=100, value=50)
-        self.slice_pos.sliderReleased.connect(self._apply_slicer)
-        f.addRow("Posición", self.slice_pos)
-        self.slice_flip = QtWidgets.QCheckBox("Invertir lado")
-        self.slice_flip.toggled.connect(self._apply_slicer)
-        f.addRow(self.slice_flip)
+        b.addWidget(self.prop_info)
+        b.addStretch()
+        v.addWidget(QtWidgets.QScrollArea(widget=body, widgetResizable=True, frameShape=QtWidgets.QFrame.NoFrame), 1)
         return w
+
+    def _filter_tree(self, text):
+        """Oculta las filas del árbol que no contienen el texto (un grupo queda si coincide algún hijo)."""
+        t = text.strip().lower()
+        for i in range(self.tree.topLevelItemCount()):
+            g = self.tree.topLevelItem(i)
+            g_hit = t in g.text(0).lower()
+            any_child = False
+            for j in range(g.childCount()):
+                c = g.child(j)
+                hit = g_hit or t in c.text(0).lower()
+                c.setHidden(not hit)
+                any_child |= hit
+            g.setHidden(not (g_hit or any_child))
 
     # -- proyecto -------------------------------------------------------------------
     def log(self, msg):
@@ -304,7 +421,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(f"GeoForm — {p.cfg['name']}  [{p.path or 'sin guardar'}]")
         self.log(p.report())
         self.layer_defs = {k: (g, lab, b) for k, g, lab, b in scene.layers(p)}
-        self.resizeDocks([self.findChild(QtWidgets.QDockWidget, "Capas")], [170], QtCore.Qt.Vertical)
+        self.resizeDocks([self.findChild(QtWidgets.QDockWidget, "Capas")], [240], QtCore.Qt.Vertical)
         self.base_kw.clear()
         self.visible = {k for k in self.layer_defs if k.startswith(DEFAULT_ON)}
         self._fill_tree()
@@ -353,6 +470,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for u, v, t in p.volume_report():
             rep.addChild(QtWidgets.QTreeWidgetItem([f"{u}: {v / 1e6:,.2f} Mm³ · {t / 1e6:,.1f} Mt"]))
         self.tree.expandAll()
+        self._filter_tree(self.tree_filter.text())
         self.tree.blockSignals(False)
 
     @staticmethod
@@ -417,20 +535,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def _fill_shape_list(self):
         self.shape_list.clear()
         for key, actor in self.actors.items():
-            row = QtWidgets.QWidget()
-            h = QtWidgets.QHBoxLayout(row)
-            h.setContentsMargins(10, 3, 10, 3)
-            h.setSpacing(12)
             eye = QtWidgets.QCheckBox()
             eye.setChecked(bool(actor.GetVisibility()))
             eye.toggled.connect(lambda c, a=actor: (a.SetVisibility(c), self.plotter.render()))
-            h.addWidget(eye)
-            lbl = QtWidgets.QLabel(self.layer_defs[key][1])
-            lbl.setMinimumWidth(220)
-            h.addWidget(lbl)
+            lbl = QtWidgets.QLabel(self.layer_defs[key][1], toolTip=self.layer_defs[key][1])
+            cells = [eye, lbl]
             c = actor.GetProperty().GetColor()
             btn = QtWidgets.QPushButton(objectName="Swatch")
-            btn.setFixedSize(44, 18)
+            btn.setFixedHeight(16)
             cmap = self.base_kw.get(key, {}).get("cmap")
             if "scalars" in self.base_kw.get(key, {}):
                 stops = ["#30123b", "#4686fb", "#1ae4b6", "#a2fc3c", "#fabb39", "#e4460a", "#7a0403"] \
@@ -441,7 +553,7 @@ class MainWindow(QtWidgets.QMainWindow):
             else:
                 btn.setStyleSheet(f"background: rgb({int(c[0] * 255)},{int(c[1] * 255)},{int(c[2] * 255)});")
                 btn.clicked.connect(lambda _=False, k=key, b=btn: self._pick_color(k, b))
-            h.addWidget(btn)
+            cells.append(btn)
             if actor.GetMapper().GetInput().GetNumberOfPolys():  # mallas (no puntos/líneas)
                 st, sh = self.styles.get(key, ("Sólido", "Suave"))
                 style = QtWidgets.QComboBox()
@@ -451,17 +563,19 @@ class MainWindow(QtWidgets.QMainWindow):
                 shade.addItems(["Suave", "Plano"])
                 shade.setCurrentText(sh)
                 for w in (style, shade):
-                    w.setFixedWidth(150 if w is style else 80)
+                    w.setFixedHeight(22)
                     w.currentTextChanged.connect(lambda _=None, k=key, a=style, b=shade: self._apply_style(k, a.currentText(), b.currentText()))
-                    h.addWidget(w)
+                    cells.append(w)
+            else:  # puntos/líneas: celdas vacías para que la opacidad quede en su columna
+                cells += [QtWidgets.QWidget(), QtWidgets.QWidget()]
             s = QtWidgets.QSlider(QtCore.Qt.Horizontal, minimum=0, maximum=100)
-            s.setFixedWidth(160)
             s.setValue(int(actor.GetProperty().GetOpacity() * 100))
             s.valueChanged.connect(lambda v, a=actor: (a.GetProperty().SetOpacity(v / 100), self.plotter.render()))
-            h.addWidget(s)
-            h.addStretch()
+            cells.append(s)
+            row = self._layer_row(QtWidgets.QWidget(), cells)
             it = QtWidgets.QListWidgetItem()
-            it.setSizeHint(row.sizeHint())
+            it.setData(QtCore.Qt.UserRole, key)
+            it.setSizeHint(QtCore.QSize(row.sizeHint().width(), 28))  # mismo alto con o sin desplegables
             self.shape_list.addItem(it)
             self.shape_list.setItemWidget(it, row)
 

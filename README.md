@@ -30,7 +30,7 @@ Modelamiento geológico implícito, estructural y estimación de recursos a part
 - **Diseño** ([theme.py](geoform/theme.py)): tema oscuro, tipografía Inter/Segoe UI Variable, iconos
   SVG; la GUI, los gráficos y la escena 3D comparten la misma paleta.
 - **GUI** ([gui.py](geoform/gui.py)):
-  - árbol de proyecto, capas (visibilidad, color, opacidad), inspector y slicer;
+  - árbol de proyecto con filtro, capas (visibilidad, color, opacidad) con panel de propiedades, y franja de la escena con vistas y slicer;
   - pestañas *Variograma* y *Recursos*, con tarjetas KPI;
   - diálogos de proyecto nuevo y de parámetros (orden estratigráfico, intrusivos, fallas, dominio,
     resoluciones).
