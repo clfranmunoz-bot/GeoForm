@@ -76,7 +76,10 @@ class CorrelationView(QtWidgets.QWidget):
         self.align = QtWidgets.QComboBox()
         self.align.addItems(["Alinear por profundidad", "Alinear por cota (collar)"])
         self.depth = QtWidgets.QSpinBox(minimum=0, maximum=5000, value=0, suffix=" m", specialValueText="Prof. completa")
-        for w in (self.search, self.list, self.align, self.depth):
+        self.reassign_btn = QtWidgets.QPushButton("Reasignar tramo…")
+        self.reassign_btn.setToolTip("Cambiar la litología de un tramo del sondaje (el CSV no se modifica)")
+        self.reassign_btn.clicked.connect(self.reassign)
+        for w in (self.search, self.list, self.align, self.depth, self.reassign_btn):
             side.addWidget(w)
         side.addWidget(QtWidgets.QLabel("Ctrl/Shift + clic para varios (máx. 8)", objectName="Muted"))
         h.addLayout(side)
@@ -89,10 +92,12 @@ class CorrelationView(QtWidgets.QWidget):
 
     def refresh(self):
         p = self.win.project
+        keep = {it.text() for it in self.list.selectedItems()} & set(p.intervals)  # al recalcular sigue la selección
         self.list.blockSignals(True)
         self.list.clear()
         self.list.addItems(sorted(p.intervals))
-        best = sorted(p.intervals, key=lambda h: -np.mean([r[2] for r in (p.assays or {}).get(h, [])] or [0]))[:5]
+        best = keep or sorted(p.intervals,
+                              key=lambda h: -np.mean([r[2] for r in (p.assays or {}).get(h, [])] or [0]))[:5]
         for i in range(self.list.count()):  # vista inicial: los 5 sondajes de mayor ley media
             self.list.item(i).setSelected(self.list.item(i).text() in best)
         self.list.blockSignals(False)
@@ -110,3 +115,73 @@ class CorrelationView(QtWidgets.QWidget):
         holes = [it.text() for it in self.list.selectedItems()][:8]
         draw_correlation(self.fig, p, holes, self.align.currentIndex() == 1, self.depth.value() or None)
         self.canvas.draw_idle()
+
+    def reassign(self):
+        p = self.win.project
+        if p is None or not hasattr(p, "intervals"):
+            return
+        cur, sel = self.list.currentItem(), self.list.selectedItems()
+        d = ReassignDialog(p, cur.text() if cur and cur.isSelected() else sel[0].text() if sel else None, self)
+        if d.exec() and d.edits() != p.cfg["interval_edits"]:
+            p.cfg["interval_edits"] = d.edits()  # lista nueva: nunca se modifica la de DEFAULTS
+            self.win.rebuild()  # cambian los datos de entrada: modelo completo
+
+
+class ReassignDialog(QtWidgets.QDialog):
+    """Cambia la litología de un tramo de sondaje [desde, hasta) sin tocar el CSV (cfg["interval_edits"],
+    aplicado por app.edit_intervals al cargar) y lista las ediciones guardadas para quitarlas."""
+
+    def __init__(self, project, hole, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Reasignar tramo")
+        self.resize(520, 460)
+        self.saved = list(project.cfg["interval_edits"])
+        v = QtWidgets.QVBoxLayout(self)
+        f = QtWidgets.QFormLayout()
+        self.hole = QtWidgets.QComboBox()
+        self.hole.addItems(sorted(project.intervals))
+        self.hole.setCurrentText(hole or "")
+        self.lo, self.hi = (QtWidgets.QDoubleSpinBox(minimum=0, maximum=10000, decimals=2, suffix=" m") for _ in range(2))
+        self.lith = QtWidgets.QComboBox(editable=True)  # unidades del modelo y códigos del CSV; se puede escribir otra
+        self.lith.addItems(list(dict.fromkeys([*project.units, *project.lith_counts])))
+        for label, w in (("Sondaje", self.hole), ("Desde", self.lo), ("Hasta", self.hi), ("Litología", self.lith)):
+            f.addRow(label, w)
+        v.addLayout(f)
+        v.addWidget(QtWidgets.QLabel("Una litología nueva entra al modelo como una unidad más. Deja Desde y Hasta "
+                                     "en 0 para solo quitar ediciones.", objectName="Muted", wordWrap=True))
+        v.addWidget(QtWidgets.QLabel("EDICIONES DEL PROYECTO · en orden, la última manda", objectName="SectionTitle"))
+        self.table = QtWidgets.QTableWidget(len(self.saved), 4)
+        self.table.setHorizontalHeaderLabels(["Sondaje", "Desde", "Hasta", "Litología"])
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        for r, e in enumerate(self.saved):
+            for j, k in enumerate(("hole", "from", "to", "lithology")):
+                self.table.setItem(r, j, QtWidgets.QTableWidgetItem(str(e.get(k))))
+            self.table.item(r, 0).setData(QtCore.Qt.UserRole, r)  # índice en self.saved: viaja con la fila
+        v.addWidget(self.table, 1)
+        rm = QtWidgets.QPushButton("Quitar seleccionada")
+        rm.clicked.connect(lambda: self.table.removeRow(self.table.currentRow()))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(rm)
+        row.addStretch()
+        v.addLayout(row)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+
+    def _ok(self):
+        lo, hi = self.lo.value(), self.hi.value()
+        if (lo or hi) and (hi <= lo or not self.lith.currentText().strip()):
+            QtWidgets.QMessageBox.warning(self, "GeoForm", "El tramo necesita Hasta mayor que Desde y una litología.")
+            return
+        self.accept()
+
+    def edits(self):
+        """Ediciones que quedan en la tabla + el tramo del formulario (si Hasta > Desde), en ese orden."""
+        out = [self.saved[self.table.item(r, 0).data(QtCore.Qt.UserRole)] for r in range(self.table.rowCount())]
+        if self.hi.value() > self.lo.value():
+            out.append({"hole": self.hole.currentText(), "from": self.lo.value(), "to": self.hi.value(),
+                        "lithology": self.lith.currentText().strip()})
+        return out

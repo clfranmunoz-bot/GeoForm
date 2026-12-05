@@ -78,6 +78,29 @@ def group_intervals(intervals, groups):
     return out
 
 
+def edit_intervals(intervals, edits, problems=None):
+    """Reasigna tramos [{hole, from, to, lithology}] en orden (la última edición manda): el tramo [from, to) toma
+    la litología y parte los intervalos que cruza; en el sondaje editado se funden los contiguos de igual unidad.
+    Solo cambia lo logueado (no inventa intervalos en huecos ni bajo el fondo). Una edición de un sondaje
+    inexistente, con hasta <= desde o sin litología se omite y va a `problems` como
+    (sondaje, "interval_edits", nº de edición, descripción). No modifica `intervals`."""
+    out = dict(intervals)
+    for k, e in enumerate(edits, 1):
+        h, f, t, lith = (e.get(c) for c in ("hole", "from", "to", "lithology"))
+        num = all(isinstance(v, (int, float)) for v in (f, t))
+        msg = ("el sondaje no existe" if h not in out else f"hasta ({t}) <= desde ({f})" if not (num and t > f)
+               else "sin litología" if not lith else None)
+        if msg:
+            if problems is not None:
+                problems.append((h, "interval_edits", k, f"edición omitida: {msg}"))
+            continue
+        f, t = float(f), float(t)
+        ints = [(lo, hi, u) for a, b, l in out[h]
+                for lo, hi, u in ((a, min(b, f), l), (max(a, f), min(b, t), lith), (max(a, t), b, l)) if hi > lo]
+        out[h] = group_intervals({h: ints}, {})[h]
+    return out
+
+
 def load_assays(assays_csv, element=None, mapping=None, holes=None, problems=None):
     """CSV de assays -> {hole_id: [(from_depth, to_depth, value), ...]} (filtrado por element).
     Con `holes` (ids de collars) se omiten los demás sondajes y se reportan en `problems`."""
