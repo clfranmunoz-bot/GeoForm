@@ -48,6 +48,7 @@ DEFAULTS = {
     # búsqueda del kriging de bloques: min/max compósitos y radios (mayor, semi-mayor, menor) del
     # elipsoide, orientado como el variograma; radii None = sin límite
     "search": {"min": 1, "max": 24, "radii": None},
+    "fault_filter": 0.0,           # m: descarta contactos de sondaje a menos de esto de una falla que los desplaza (0 = no)
     "simulations": 0,              # realizaciones SGS (0 = no simular); ~3 s c/u en el demo
     "smu": [1, 1, 1],              # re-bloqueo a SMU en bloques (fx, fy, fz) para la curva ley-tonelaje
     "mesh_refinement": 1,          # 1=sin subdividir (rápido), 2=Loop, 3=Butterfly (suaviza contactos voxel)
@@ -104,6 +105,8 @@ class Project:
                     c[key] = list(dict.fromkeys(map(tr, c[key])))
             c["domain"] = c["domain"] and tr(c["domain"])
             c["contacts"] = {tr(u): t for u, t in c["contacts"].items()}
+            c["faults"] = [{**f, "affects": list(dict.fromkeys(map(tr, f["affects"])))} if f.get("affects") else f
+                           for f in c["faults"]]
         intr, veins = self.cfg["intrusions"], self.cfg["veins"]
         self.strat = [u for u in (self.cfg["stratigraphy"] or units) if u not in intr and u not in veins]
         self.units = self.strat + list(intr) + [v for v in veins if v in units]
@@ -129,7 +132,8 @@ class Project:
                               self.cfg["intrusions"], self.cfg["faults"], self.dem, self.cfg["cell"],
                               self.cfg["picks"], self.cfg["volumes"], self.units[len(self.strat) + len(self.cfg["intrusions"]):],
                               mesh_refinement=self.cfg["mesh_refinement"], drift=self.cfg["drift"],
-                              anisotropy=self.cfg["anisotropy"], contacts=self.cfg["contacts"]).build()
+                              anisotropy=self.cfg["anisotropy"], contacts=self.cfg["contacts"],
+                              fault_filter=self.cfg["fault_filter"]).build()
         self.blocks = self.vario = self.comp = self.all_comp = self.pit = self.xval = self.sims = None
         if estimate and self.assays:
             self.estimate()
@@ -263,6 +267,13 @@ class Project:
         el, un = self.cfg["element"], self.cfg["unit"]
         lines = ["VOLÚMENES Y TONELAJES POR UNIDAD", f"{'Unidad':<14}{'Volumen (m3)':>16}{'Tonelaje (t)':>16}"]
         lines += [f"{u:<14}{v:>16,.0f}{t:>16,.0f}" for u, v, t in self.volume_report()]
+        if self.model.faults:
+            from .geomodel import fault_throw
+            lines += ["", "FALLAS · salto vertical aparente = cota yacente - colgante (> 0 colgante hundido)"]
+            for i, f in enumerate(self.model.faults):
+                lines += [f"  {f['name']}"] + [f"    {k:<24}" + ("no lo desplaza" if v is None else
+                                                             f"{v[0]:>7.1f} m  (RIQ {v[1]:.1f} m, {v[2]} columnas)")
+                                               for k, v in fault_throw(self.model, i).items()]
         gt = self.grade_tonnage()
         if gt:
             smu = "" if self.cfg["smu"] == [1, 1, 1] else f"  SMU {'x'.join(map(str, self.cfg['smu']))} bloques"
@@ -314,6 +325,13 @@ def demo():
               "Basamento": 63448312.5, "Porfido": 15103125.0, "Veta": 303649.6412912625}
     vm = p.model.volumes()
     assert list(vm) == list(before) and np.allclose(list(vm.values()), list(before.values()), rtol=1e-9), vm
+    # sin fallas: volúmenes de antes de "affects" y fault_filter (2026-12-05, celda 15)
+    s = demo_project()
+    s.cfg.update(cell=15.0, faults=[])
+    s.log = lambda *_: None
+    vs = s.load().build(estimate=False).model.volumes()
+    assert np.allclose(list(vs.values()), [5926500.0, 44420062.5, 34565062.5, 63455062.5, 15103125.0,
+                                           303649.6412912625], rtol=1e-9), vs
     # análisis de contacto dominio | vecino con más contactos: muestras a ambos lados, pórfido más rico
     b, c, m, n, nc = p.contact_analysis(p.cfg["domain"])
     assert b == "Volcanico" and nc > 0 and n[c < 0].sum() > 0 and n[c > 0].sum() > 0, (b, nc, n)
@@ -388,7 +406,19 @@ def demo():
         o.cfg["faults"] = [{**o.cfg["faults"][0], "points": pts}]
         r = Project.open(o.save(os.path.join(tmp, "curva.geoform")))
         assert r.cfg["faults"][0]["points"] == pts, r.cfg["faults"]
-    print("project: OK\n" + p.report())
+        # affects: guardar y abrir la conserva; al agrupar litologías pasa a nombrar los grupos
+        aff = ["Volcanico", "Sedimentario", "Basamento"]
+        o.cfg["faults"] = [{**o.cfg["faults"][0], "affects": aff}]
+        r = Project.open(o.save(os.path.join(tmp, "afecta.geoform")))
+        assert r.cfg["faults"][0]["affects"] == aff, r.cfg["faults"]
+        r.cfg["lith_groups"], r.log = {"Volcanico": "Secuencia", "Sedimentario": "Secuencia"}, lambda *_: None
+        assert r.load().cfg["faults"][0]["affects"] == ["Secuencia", "Basamento"], r.cfg["faults"]
+        with open(os.path.join(tmp, "sin_filtro.geoform"), "w", encoding="utf-8") as fh:
+            json.dump({k: v for k, v in old.items() if k != "fault_filter"}, fh)
+        assert Project.open(fh.name).cfg["fault_filter"] == 0.0
+    rep = p.report()
+    assert "FALLAS" in rep and "Techo Sedimentario" in rep, rep
+    print("project: OK\n" + rep)
 
 
 if __name__ == "__main__":
