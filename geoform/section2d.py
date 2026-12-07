@@ -405,7 +405,12 @@ class SectionView(QtWidgets.QWidget):
         if p is None or p.model is None:
             return
         if self._fence():
-            return self._draw_fence(keep_camera)
+            p = self.win.project
+            if fence_segments(self._fence(), p.model.grid.bounds)[2].sum() > 0:
+                return self._draw_fence(keep_camera)
+            # el modelo cambió y la quebrada ya no lo corta: se vuelve al perfil recto
+            p.cfg["section"] = {k: v for k, v in p.cfg["section"].items() if k != "points"}
+            self._lock()
         m, (normal, origin, along) = p.model, self._plane()
         toward = -1.0  # la cámara mira hacia +normal, desde el lado negativo (sur en E-O / oeste en N-S)
         off = np.array(normal) * toward  # desplaza líneas hacia la cámara: siempre sobre las caras
