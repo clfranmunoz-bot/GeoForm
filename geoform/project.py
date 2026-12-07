@@ -694,6 +694,22 @@ def demo():
     print(f"búsqueda octantes 2 + por sondaje 3: {int(np.isfinite(go).sum())} bloques estimados (por defecto "
           f"{int(ok.sum())}), ley media {np.nanmean(go):.4f} (por defecto {np.nanmean(gd):.4f}), xval RMSE "
           f"{q.xval[2]['RMSE']:.4f}, estimación {t_oct:.1f} s")
+    # kriging universal (deriva lineal, 2026-12-07), también en una copia: leyes cerca del ordinario y xval calculada
+    q = copy.copy(p)
+    q.cfg = {**p.cfg, "method": "universal_kriging", "simulations": 0, "grade_shells": []}
+    q.log = lambda *_: None
+    t0 = time.perf_counter()
+    q.estimate()
+    t_uk = time.perf_counter() - t0
+    gu = q.blocks.cell_data["grade"]
+    r_uk = np.corrcoef(gu[ok], gd[ok])[0, 1]
+    assert np.array_equal(np.isfinite(gu), ok) and not np.allclose(gu[ok], gd[ok]), np.nanmean(gu)
+    assert abs(np.nanmean(gu) - np.nanmean(gd)) < 0.03 * np.nanmean(gd) and r_uk > 0.9, (np.nanmean(gu), r_uk)
+    assert q.xval is not None and np.isfinite(q.xval[2]["RMSE"]) and q.xval[2]["RMSE"] != p.xval[2]["RMSE"]
+    assert np.array_equal(p.blocks.cell_data["grade"], gd, equal_nan=True) and p.cfg["method"] == "kriging"
+    print(f"kriging universal: ley media {np.nanmean(gu):.4f} (ordinario {np.nanmean(gd):.4f}), correlación "
+          f"{r_uk:.4f}, xval RMSE {q.xval[2]['RMSE']:.4f} (ordinario {p.xval[2]['RMSE']:.4f}), "
+          f"{int((gu[ok] == gd[ok]).sum())} bloques con ordinario (vecinos sin deriva definida), estimación {t_uk:.1f} s")
     # validación cruzada y clasificación con cfg["search"] y cfg["method"]: por defecto, los números de antes
     # (2026-12-05: sesgo, R, RMSE; Medido / Indicado / Inferido en t)
     from .estimation import classify, cross_validate

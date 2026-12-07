@@ -1490,6 +1490,7 @@ class ParametersDialog(QtWidgets.QDialog):
         self.method = QtWidgets.QComboBox()
         self.method.addItems(["kriging", "idw", "nearest"])
         self.method.addItem("kriging simple (media conocida)", "simple_kriging")  # rótulo ≠ clave: va en el dato
+        self.method.addItem("kriging universal (deriva lineal)", "universal_kriging")
         self.method.setCurrentIndex(max(0, self.method.findText(project.cfg["method"]),
                                         self.method.findData(project.cfg["method"])))
         self.method.setToolTip("Kriging ordinario, inverso de la distancia, vecino más cercano o kriging simple "

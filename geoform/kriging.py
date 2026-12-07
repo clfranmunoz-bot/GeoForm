@@ -127,14 +127,47 @@ def _nested_cov(h, model_type, sill, structures):
     return c
 
 
-def _weights(C, c, simple=False):
+def _drift(P, p):
+    """Deriva lineal del kriging universal: F (m, 4) = [1, x', y', z'] de los vecinos P y f (4,) del target p, con
+    coordenadas centradas en la media de los vecinos y divididas por su mayor desvío (condicionamiento). None si los
+    vecinos no la definen: menos de 5 (4 términos + 1 grado de libertad) o coplanares / colineales (p. ej. un solo
+    sondaje recto, o dos); ese bloque se estima con kriging ordinario.
+    shortcut: «casi coplanar» = menor valor singular de las coordenadas centradas < 5 % del mayor; con vecinos de 2-3
+    sondajes la deriva queda mal definida en la normal y extrapola sin control (demo: leyes de -2,8 a 23 con 1e-6, de
+    0,3 a 2,1 con 5 %). Afinar si hace falta deriva con datos en capas delgadas."""
+    if len(P) < 5:
+        return None
+    c = P.mean(axis=0)
+    s = np.abs(P - c).max()
+    if s == 0:
+        return None
+    Q = (P - c) / s
+    sv = np.linalg.svd(Q, compute_uv=False)
+    if sv[-1] < 0.05 * sv[0]:
+        return None
+    return np.column_stack([np.ones(len(P)), Q]), np.concatenate([[1.0], (p - c) / s])
+
+
+def _weights(C, c, simple=False, drift=None):
     """Pesos del kriging local: C covarianzas entre los m vecinos, c covarianzas vecino-target.
     Ordinario: pesos que suman 1 (multiplicador de Lagrange mu). Simple: C w = c sin restricción, mu = 0.
+    drift = (F, f) de _drift: kriging universal (Chilès & Delfiner), Σ w F_l = f_l por cada función de deriva y
+    mu = Σ mu_l f_l; si el sistema es singular cae al ordinario.
     -> (w, mu); varianza de kriging = C(0) - w·c - mu."""
-    from scipy.linalg import solve
+    from scipy.linalg import LinAlgError, solve
 
     if simple:
         return solve(C, c), 0.0
+    if drift is not None:
+        F, f = drift
+        m, q = len(c), len(f)
+        K = np.zeros((m + q, m + q))
+        K[:m, :m], K[:m, m:], K[m:, :m] = C, F, F.T
+        try:
+            w = solve(K, np.concatenate([c, f]))
+            return w[:m], float(w[m:] @ f)
+        except LinAlgError:
+            pass
     m = len(c)
     K = np.empty((m + 1, m + 1))
     K[:m, :m] = C
@@ -151,7 +184,8 @@ def _weights(C, c, simple=False):
 def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugget=None, sill=None, 
                         aniso=(1.0, 1.0, 1.0), model_type="spherical", 
                         rotation_matrix=None, aniso_ratios=None, min_samples=1, search_radii=None, mean=None,
-                        structures=None, max_per_octant=0, max_per_hole=0, hole_ids=None):
+                        structures=None, max_per_octant=0, max_per_hole=0, hole_ids=None,
+                        drift=0):
     """Kriging ordinario 3D local (vecindad móvil) con variograma configurable.
     
     Para cada target resuelve el sistema OK con sus k vecinos más cercanos.
@@ -167,7 +201,10 @@ def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugge
     structures: variograma anidado [(meseta parcial, alcance), ...] (Variogram.kriging_kwargs con 2+ estructuras):
     C = Σ estructuras + pepita en h = 0; range_ no se usa. None = una estructura (range_, nugget, sill).
     max_per_octant / max_per_hole (0 = sin límite): búsqueda restringida (select_neighbors) con hole_ids = sondaje de
-    cada muestra; el mínimo min_samples se cuenta después de las restricciones."""
+    cada muestra; el mínimo min_samples se cuenta después de las restricciones.
+    drift=1: kriging universal con deriva lineal en x, y, z (_drift); un bloque cuyos vecinos no definen la deriva
+    (menos de 5, coplanares o colineales) o con sistema singular se estima con kriging ordinario. Limitación conocida:
+    usa el variograma de la ley tal cual; en rigor debería ser el de los residuos de la deriva."""
     from scipy.spatial.distance import cdist
 
     # Transformar a espacio anisotrópico
@@ -202,7 +239,8 @@ def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugge
         if m < max(min_samples, 1):
             out[i] = np.nan
             continue
-        w, _ = _weights(cov(cdist(xyz[idx], xyz[idx])), cov(dist), simple)
+        w, _ = _weights(cov(cdist(xyz[idx], xyz[idx])), cov(dist), simple,
+                        _drift(xyz[idx], p) if drift and not simple else None)
         out[i] = float(w @ values[idx]) if not simple else mean + float(w @ (values[idx] - mean))
     return out
 
@@ -214,10 +252,17 @@ def simple_kriging_3d(xyz, values, targets, mean=None, **kw):
     return ordinary_kriging_3d(xyz, values, targets, mean=float(np.mean(values) if mean is None else mean), **kw)
 
 
+def universal_kriging_3d(xyz, values, targets, **kw):
+    """Kriging universal 3D local con deriva lineal en x, y, z (ver drift en ordinary_kriging_3d); misma búsqueda,
+    anisotropía, variograma anidado y restricciones. La varianza: ordinary_kriging_3d_variance(..., drift=1)."""
+    return ordinary_kriging_3d(xyz, values, targets, drift=1, **kw)
+
+
 def ordinary_kriging_3d_variance(xyz, values, targets, range_=None, n_neighbors=16, nugget=None, sill=None, 
                                  aniso=(1.0, 1.0, 1.0), model_type="spherical",
                                  rotation_matrix=None, aniso_ratios=None, min_samples=1, search_radii=None,
-                                 structures=None, max_per_octant=0, max_per_hole=0, hole_ids=None):
+                                 structures=None, max_per_octant=0, max_per_hole=0, hole_ids=None,
+                                 drift=0):
     """Kriging ordinario 3D con varianza de estimación (varianza de kriging).
     
     Returns: (estimates, variances) - ambos arrays de forma (M,).
@@ -259,7 +304,7 @@ def ordinary_kriging_3d_variance(xyz, values, targets, range_=None, n_neighbors=
             out[i] = var_out[i] = np.nan
             continue
         c = cov(dist)
-        w, mu = _weights(cov(cdist(xyz[idx], xyz[idx])), c)
+        w, mu = _weights(cov(cdist(xyz[idx], xyz[idx])), c, drift=_drift(xyz[idx], p) if drift else None)
         out[i] = float(w @ values[idx])
         # varianza de kriging sigma2_K = C(0) - w·c - mu (mu: multiplicador de Lagrange); >= 0 por redondeo
         var_out[i] = max(S - float(w @ c) - mu, 0.0)
@@ -411,7 +456,41 @@ def demo():
     except ValueError:
         pass
 
-    print("kriging: OK (IDW constante + lineal + kriging ordinario 3D local + covarianzas + kriging simple)")
+    # kriging universal (deriva lineal). (a) datos exactamente lineales: reproduce el valor fuera del casco de los datos
+    lin = lambda P: 1.5 + 2 * P[:, 0] - 3 * P[:, 1] + 0.5 * P[:, 2]  # noqa: E731
+    out_t = np.array([[80.0, 80, 80], [-30.0, 20, 10], [25.0, 25, 120], [150.0, -40, 60]])
+    kw = dict(range_=30.0, nugget=0.0, sill=1.0, n_neighbors=24)
+    uk, okl = universal_kriging_3d(pts3, lin(pts3), out_t, **kw), ordinary_kriging_3d(pts3, lin(pts3), out_t, **kw)
+    assert np.abs(uk - lin(out_t)).max() < 1e-6 and np.abs(okl - lin(out_t)).min() > 1.0, (uk - lin(out_t), okl)
+    # (b) 7 datos: estimado y varianza = solve directo del sistema universal [[C, F], [Fᵀ, 0]] con F = [1, x, y, z]
+    p7 = rng.uniform(0, 40, (7, 3))
+    z7 = rng.normal(2, 1, 7)
+    t7 = np.array([[20.0, 20, 20], [55.0, 10, 30]])
+    C7 = Cs(np.linalg.norm(p7[:, None] - p7[None], axis=-1))
+    K = np.zeros((11, 11))
+    K[:7, :7], K[:7, 7:] = C7, np.column_stack([np.ones(7), p7])
+    K[7:, :7] = K[:7, 7:].T
+    ref_e, ref_v = [], []
+    for t in t7:
+        c, f = Cs(np.linalg.norm(p7 - t, axis=1)), np.append(1.0, t)
+        sol = np.linalg.solve(K, np.append(c, f))
+        ref_e.append(sol[:7] @ z7)
+        ref_v.append(S - sol[:7] @ c - sol[7:] @ f)
+    kw = dict(sill=S, nugget=0.0, range_=a, n_neighbors=24)
+    ue, uv = ordinary_kriging_3d_variance(p7, z7, t7, drift=1, **kw)
+    assert np.allclose(universal_kriging_3d(p7, z7, t7, **kw), ref_e, atol=1e-10) and np.allclose(ue, ref_e, atol=1e-10)
+    assert np.allclose(uv, ref_v, atol=1e-10) and not np.allclose(ue, ordinary_kriging_3d(p7, z7, t7, **kw)), (uv, ref_v)
+    # (c) un solo sondaje vertical (colineal) o menos de 5 vecinos: no define la deriva -> igual al ordinario
+    pv1 = np.column_stack([np.full(10, 10.0), np.full(10, 10.0), np.arange(0.0, 100, 10)])
+    zv1, tv1 = rng.normal(1, 0.3, 10), np.array([[30.0, 10, 45], [10.0, 60, 5]])
+    assert np.array_equal(universal_kriging_3d(pv1, zv1, tv1, **kw), ordinary_kriging_3d(pv1, zv1, tv1, **kw))
+    assert np.array_equal(ordinary_kriging_3d_variance(pv1, zv1, tv1, drift=1, **kw)[1],
+                          ordinary_kriging_3d_variance(pv1, zv1, tv1, **kw)[1])
+    assert np.array_equal(universal_kriging_3d(p7, z7, t7, **{**kw, "n_neighbors": 4}),
+                          ordinary_kriging_3d(p7, z7, t7, **{**kw, "n_neighbors": 4}))
+
+    print("kriging: OK (IDW constante + lineal + kriging ordinario 3D local + covarianzas + kriging simple + octantes/sondaje + "
+          f"universal: extrapolación lineal error {np.abs(uk - lin(out_t)).max():.1e}, ordinario {np.abs(okl - lin(out_t)).max():.1f})")
 
 
 if __name__ == "__main__":
