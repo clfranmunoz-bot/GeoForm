@@ -140,7 +140,7 @@ def _content(p):
                   ("Variograma", f"{MODELS[v.model_type]}, {'manual' if vc['mode'] == 'manual' else 'ajuste automático'}"),
                   ("Nugget / meseta", f"{v.nugget:.4f} / {v.sill:.4f}"),
                   ("Alcances", " / ".join(f"{r:.0f}" for r in r3)
-                   + (" m (mayor/semi/menor, 1.ª)" if st2 else " m (mayor / semi / menor)")),
+                   + (" m (mayor/semi/menor, la más larga)" if st2 else " m (mayor / semi / menor)")),
                   ("Orientación", f"az. {vc['bearing']:g}° · inm. {vc['plunge']:g}° · giro {vc['dip']:g}°")]
         if st2:
             pairs.append(("Estructuras", " + ".join(f"{s:.4f} a {r:.0f} m" for s, r in st2)))  # meseta parcial a alcance
@@ -383,7 +383,7 @@ def _content(p):
         from .planning import prognosis
 
         n_sec += 1
-        out.append(("section", f"{n_sec} · Sondajes planificados", "Pronóstico de cada sondaje propuesto, trazado recto "
+        out.append(("section", f"{n_sec} · Sondajes planificados", "Pronóstico de cada sondaje propuesto, trazado "
                     "desde su collar sobre el modelo (cada 1 m): metros en el dominio y ley media de los bloques "
                     "estimados que atraviesa en él.", True))
         rs = [(h, prognosis(p, h)) for h in c["planned_holes"]]

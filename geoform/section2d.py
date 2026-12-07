@@ -928,6 +928,10 @@ def demo():
     assert "points" not in p.cfg["section"] and view.az.isEnabled() and view.az.value() == 90
     view._use_section(0)
     assert "points" not in p.cfg["section"]
+    # una quebrada que ya no corta el modelo (p. ej. el modelo se achicó): draw() vuelve al perfil recto sin fallar
+    p.cfg["section"] = {**p.cfg["section"], "points": [[lo[0] - 900, lo[1] - 900], [lo[0] - 500, lo[1] - 900]]}
+    view.draw()
+    assert "points" not in p.cfg["section"] and view.az.isEnabled()
     view.view.close()
     app.processEvents()
     print(f"section2d: OK  quebrada en L: 600 m, quiebre a 300 m, {len(ftr)} sondajes proyectados")
