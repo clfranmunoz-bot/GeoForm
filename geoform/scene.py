@@ -320,7 +320,9 @@ def decorate(plotter, project, zscale=1.0):
     z0, z1, nz = _nice(b[4] / zscale, b[5] / zscale, 4)  # cotas reales con exageración vertical
     # caja en coordenadas redondas, grilla fina solo en las caras de atrás y rótulos 2D (nítidos, sin rotar)
     grid = plotter.show_bounds(bounds=[x0, x1, y0, y1, z0 * zscale, z1 * zscale], axes_ranges=[x0, x1, y0, y1, z0, z1],
-                               xtitle="", ytitle="", ztitle="", color=c["grid"],  # la unidad va en cada rótulo
+                               # la unidad va en cada rótulo; " " y no "": un título vacío deja un vtkVectorText
+                               # sin texto que llena la consola de «Text is not set!» en cada redibujo
+                               xtitle=" ", ytitle=" ", ztitle=" ", color=c["grid"],
                                location="outer", grid="back", ticks="outside", minor_ticks=False,
                                use_3d_text=False, bold=False, font_family="arial", font_size=12, fmt="%.0f",
                                n_xlabels=nx, n_ylabels=ny, n_zlabels=nz)

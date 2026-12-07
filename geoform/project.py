@@ -130,13 +130,13 @@ class Project:
                 self.strat.insert(next((i for i, s in enumerate(self.strat)
                                         if s in units and units.index(s) > units.index(u)), len(self.strat)), u)
         self.units = self.strat + list(intr) + [v for v in veins if v in units]
+        from .geomodel import check_affects
+
         for f in self.cfg["faults"]:  # «Afecta a» mal escrito o de una sola capa: la falla no desplazaría nada, sin aviso
-            aff = f.get("affects") or []
-            bad = [u for u in aff if u not in self.units]
+            bad, moves = check_affects(f.get("affects") or [], self.strat, self.units[len(self.strat):])
             if bad:
                 self.log(f"Falla {f['name']}: «Afecta a» nombra unidades que no existen ({', '.join(bad)})")
-            if aff and not any(u in aff for u in self.units[len(self.strat):]) and not any(
-                    x in aff and y in aff for x, y in zip(self.strat, self.strat[1:])):
+            if not moves:
                 self.log(f"Falla {f['name']}: no desplaza nada (un contacto se desplaza si sus dos unidades están en «Afecta a»)")
         self.assays = load_assays(self.file("assays"), self.cfg["element"], mp.get("assays"), self.collars,
                                   self.problems) if self.file("assays") else None
