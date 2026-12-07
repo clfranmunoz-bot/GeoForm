@@ -639,6 +639,12 @@ class MainWindow(QtWidgets.QMainWindow):
                          ("Punto", ", ".join(f"{c:.0f}" for c in f["point"]))]
                         + [(f"Salto {k}", "no lo desplaza" if v is None else f"{v[0]:.1f} m (RIQ {v[1]:.1f} m, {v[2]} col.)")
                            for k, v in fault_throw(p.model, int(key[6:])).items()])
+        elif key.startswith("gshell:"):  # envolvente de indicador: volumen, tonelaje y ley dentro
+            s = next((v for c, v in getattr(p, "grade_shell_stats", {}).items() if f"{c:g}" == key[7:]), None)
+            if s:
+                info = rows([("Volumen", f"{s['volumen'] / 1e6:,.2f} Mm³"), ("Tonelaje", f"{s['t'] / 1e6:,.1f} Mt"),
+                             ("Ley media", f"{s['ley']:.3f} {p.cfg['unit']} ({s['frac_ley']:.0%} del volumen con ley)"),
+                             ("Metal", f"{s['metal']:,.0f} t")])
         self.prop_info.setText(info)
 
     def _tree_menu(self, pos):
@@ -649,7 +655,7 @@ class MainWindow(QtWidgets.QMainWindow):
         menu = QtWidgets.QMenu(self)
         menu.addAction("Ver solo esto", lambda: self._solo(key))
         menu.addAction("Propiedades", lambda: self._show_props(key))
-        if key.startswith(("solid:", "fault:", "topo", "surface:", "volume:")):
+        if key.startswith(("solid:", "fault:", "topo", "surface:", "volume:", "gshell:")):
             menu.addAction("Exportar malla...", lambda: self._export_mesh(key))
         if key.startswith("volume:"):
             menu.addAction("Eliminar volumen", lambda: self._delete_volume(key[7:]))

@@ -72,6 +72,7 @@ class Project:
         self.pit = self.xval = self.sims = None
         self.comp = self.all_comp = None
         self.grade_shells = {}  # {corte: (campo por bloque, volumen m³, malla)} envolventes de indicador
+        self.grade_shell_stats = {}  # {corte: grade_shell.shell_stats} tonelaje y ley dentro de cada envolvente
         self.log = print
 
     # -- E/S ------------------------------------------------------------------------
@@ -164,6 +165,7 @@ class Project:
                               interpolant=self.cfg["interpolant"], interpolant_range=self.cfg["interpolant_range"]).build()
         self.blocks = self.vario = self.comp = self.all_comp = self.pit = self.xval = self.sims = None
         self.grade_shells = {}
+        self.grade_shell_stats = {}
         if estimate and self.assays:
             self.estimate()
         return self
@@ -281,6 +283,19 @@ class Project:
             self.grade_shells[k] = indicator_shell(*self.all_comp, k, self.blocks, under, A=self.model.A)
             self.log(f"Envolvente de ley {self.cfg['element']} ≥ {k:g} (RBF de indicador): "
                      f"{self.grade_shells[k][1]:,.0f} m³")
+        # tonelaje y ley dentro de cada envolvente: densidad de la unidad de cada bloque (label_at en el centro;
+        # fuera del modelo, la de por defecto) y ley de los bloques estimados (dominio)
+        self.grade_shell_stats = {}
+        if self.grade_shells:
+            from .grade_shell import shell_stats
+
+            d = np.array([self.density(u) for u in self.units] + [self.density(None)])
+            dens = d[self.model.label_at(c)]  # label -1 -> último = densidad por defecto
+            bv = float(np.prod(self.blocks.spacing))
+            for k, (f, _v, _m) in self.grade_shells.items():
+                s = self.grade_shell_stats[k] = shell_stats(f, bv, dens, self.blocks.cell_data["grade"], self.cfg["unit"])
+                self.log(f"  {s['t']:,.0f} t; ley media {s['ley']:.3f} {self.cfg['unit']} en el {s['frac_ley']:.0%} "
+                         f"con ley estimada; metal {s['metal']:,.0f} t")
 
     def indicator_probs(self):
         """[(corte, P(ley ≥ corte) por bloque)] de los cortes de indicador ya estimados en el modelo de bloques."""
@@ -385,8 +400,12 @@ class Project:
             lines += [f"{c:>12.2f}{np.nanmean(p):>10.2f}{(p >= 0.5).sum() * bt:>18,.0f}" for c, p in ind]
         if self.grade_shells:
             lines += ["", "ENVOLVENTES DE LEY  RBF de indicador, isosuperficie 0,5 (compósitos de todo el modelo)",
-                      f"{'Corte ' + el + un:>12}{'Volumen (m3)':>16}"]
-            lines += [f"{c:>12.2f}{v:>16,.0f}" for c, (_f, v, _m) in self.grade_shells.items()]
+                      f"{'Corte ' + el + un:>12}{'Volumen (m3)':>16}{'Toneladas':>16}{'Ley media':>12}{'Metal (t)':>14}"
+                      f"{'% con ley':>11}"]
+            st = getattr(self, "grade_shell_stats", {})
+            lines += [f"{c:>12.2f}{v:>16,.0f}" + ("" if c not in st else
+                      f"{st[c]['t']:>16,.0f}{st[c]['ley']:>12.3f}{st[c]['metal']:>14,.0f}{st[c]['frac_ley']:>11.1%}")
+                      for c, (_f, v, _m) in self.grade_shells.items()]
         if self.pit is not None:
             s = self.pit[1]
             lines += ["", "PIT ÓPTIMO (clausura máxima / Lerchs-Grossmann)",
@@ -670,6 +689,50 @@ def demo():
             json.dump({k: v for k, v in q.cfg.items() if k != "grade_shells"}, fh)
         assert Project.open(fh.name).cfg["grade_shells"] == []
     print(f"envolventes de ley: ≥ 0,5 {v05:,.0f} m³ · ≥ 1 {v1:,.0f} m³")
+    # envolventes: tonelaje, ley media y metal (2026-12-07). Corte más alto -> envolvente interior: menos t, más ley.
+    # Ley media ≥ corte: la envolvente encierra donde la mayoría de los compósitos supera el corte y la ley es
+    # asimétrica positiva (media ≥ mediana), así que su media debe superarlo; holgura de 10 % por el suavizado del
+    # kriging en el borde. Metal con la convención de grade_tonnage: t con ley × ley × metal_factor("%") = / 100.
+    st = p.grade_shell_stats
+    s05, s1 = st[0.5], st[1.0]
+    assert list(st) == [0.5, 1.0] and (s05["volumen"], s1["volumen"]) == (v05, v1), st
+    assert 0 < s1["t"] <= s05["t"] and s1["ley"] >= s05["ley"], (s05, s1)
+    assert all(st[c]["ley"] >= 0.9 * c and 0 < st[c]["frac_ley"] <= 1 for c in st), st
+    assert all(np.isclose(s["metal"], s["t_ley"] * s["ley"] / 100, rtol=1e-12) for s in st.values()), st
+    dz = p.model.label_at(np.asarray(p.blocks.cell_centers().points))  # t = Σ volumen × densidad de la unidad, a mano
+    ins = np.nan_to_num(f1, nan=0) >= 0.5
+    bvol = float(np.prod(p.cfg["block"]))
+    assert np.isclose(s1["t"], sum(bvol * p.density(p.units[k] if k >= 0 else None) for k in dz[ins]), rtol=1e-12)
+    rep_env = p.report().split("ENVOLVENTES DE LEY")[1].splitlines()
+    assert rep_env[2].startswith(f"{0.5:>12.2f}{v05:>16,.0f}") and f"{s05['t']:>16,.0f}" in rep_env[2], rep_env
+    # exportación: una malla por envolvente en cada formato de malla, en cota (z = −profundidad del motor);
+    # sin cortes, la misma lista de archivos que antes
+    import pyvista as pv
+
+    from .export import export_all
+
+    with tempfile.TemporaryDirectory() as tmp:
+        con = export_all(p, os.path.join(tmp, "con"))
+        saved = p.grade_shells, p.grade_shell_stats
+        p.cfg["grade_shells"] = []
+        p.envelopes()
+        assert p.grade_shells == {} == p.grade_shell_stats and p.report() == rep  # sin cortes, reporte de antes
+        sin = export_all(p, os.path.join(tmp, "sin"))
+        p.cfg["grade_shells"] = [0.5, 1.0]
+        p.grade_shells, p.grade_shell_stats = saved
+        names = lambda fs: [os.path.basename(x) for x in fs]  # noqa: E731
+        new = [f"envolvente_indicador_Cu_{c}.{e}" for c in ("0.5", "1") for e in ("dxf", "obj", "stl", "ply", "ts", "vtk")]
+        assert not any("envolvente" in x for x in names(sin)) and sorted(names(con)) == sorted(names(sin) + new), names(con)
+        assert all(os.path.getsize(os.path.join(tmp, "con", x)) > 0 for x in new)
+        for c, mesh in ((0.5, m05), (1.0, m1)):
+            q = pv.read(os.path.join(tmp, "con", f"envolvente_indicador_Cu_{c:g}.ply"))
+            a, b = np.asarray(q.points, float), np.asarray(mesh.points, float) * [1, 1, -1]
+            assert q.n_points == mesh.n_points and np.allclose(a[np.lexsort(a.T)], b[np.lexsort(b.T)], atol=1e-3)
+            zb = p.blocks.bounds  # profundidades del motor -> la malla queda entre las cotas de la grilla (± medio bloque)
+            assert -zb[5] - bvol ** (1 / 3) <= a[:, 2].min() < a[:, 2].max() <= -zb[4] + bvol ** (1 / 3), (a[:, 2].min(), zb)
+            assert a[:, 2].max() > 0, a[:, 2].max()  # cotas positivas (el motor tiene z = profundidad, > 0 bajo cota 0)
+    print("envolventes de ley: " + " · ".join(f"≥ {c:g} {s['t'] / 1e6:,.1f} Mt a {s['ley']:.3f} % "
+                                               f"({s['frac_ley']:.0%} con ley), metal {s['metal']:,.0f} t" for c, s in st.items()))
     # validación cruzada y clasificación con cfg["search"] y cfg["method"]: por defecto, los números de antes
     # (2026-12-05: sesgo, R, RMSE; Medido / Indicado / Inferido en t)
     from .estimation import classify, cross_validate
