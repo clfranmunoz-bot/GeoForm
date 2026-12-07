@@ -405,7 +405,6 @@ class SectionView(QtWidgets.QWidget):
         if p is None or p.model is None:
             return
         if self._fence():
-            p = self.win.project
             if fence_segments(self._fence(), p.model.grid.bounds)[2].sum() > 0:
                 return self._draw_fence(keep_camera)
             # el modelo cambió y la quebrada ya no lo corta: se vuelve al perfil recto
