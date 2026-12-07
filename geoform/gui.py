@@ -1042,6 +1042,10 @@ class MainWindow(QtWidgets.QMainWindow):
         folder = menu.addAction("Todo a una carpeta (DXF / OBJ / bloques CSV / reporte TXT)…")
         menu.addAction("Informe PDF…", lambda: self._export_report("pdf"))
         menu.addAction("Informe HTML…", lambda: self._export_report("html"))
+        menu.addSeparator()  # formatos de texto opcionales (2026-12-07)
+        menu.addAction("Grillas ESRI ASCII: topografía y techos (.asc)…", lambda: self._export_extra("asc"))
+        menu.addAction("Bloques en texto para importar en Surpac (CSV + LEEME)…", lambda: self._export_extra("surpac"))
+        menu.addAction("Bloques en texto para importar en Micromine (CSV)…", lambda: self._export_extra("micromine"))
         if menu.exec(QtGui.QCursor.pos()) is not folder:
             return
         out = QtWidgets.QFileDialog.getExistingDirectory(self, "Carpeta de exportación")
@@ -1050,6 +1054,27 @@ class MainWindow(QtWidgets.QMainWindow):
 
             for f in export_all(self.project, out):
                 self.log(f"Exportado: {f}")
+
+    def _export_extra(self, fmt):
+        """Grillas .asc o bloques en texto para Surpac / Micromine, a una carpeta (export.py)."""
+        if fmt != "asc" and self.project.blocks is None:
+            QtWidgets.QMessageBox.information(self, "GeoForm", "Primero estima el modelo de bloques.")
+            return
+        out = QtWidgets.QFileDialog.getExistingDirectory(self, "Carpeta de exportación")
+        if not out:
+            return
+        from . import export
+
+        try:
+            files = {"asc": lambda: export.write_asc_grids(self.project, out),
+                     "surpac": lambda: export.write_block_surpac(self.project, os.path.join(out, "block_model_surpac.csv")),
+                     "micromine": lambda: [export.write_block_micromine(
+                         self.project, os.path.join(out, "block_model_micromine.csv"))]}[fmt]()
+        except (OSError, ValueError) as e:
+            QtWidgets.QMessageBox.critical(self, "GeoForm", f"No se pudo exportar: {e}")
+            return
+        for f in files:
+            self.log(f"Exportado: {f}")
 
     def _export_report(self, ext):
         """Informe técnico del proyecto en PDF o HTML (report_doc)."""
