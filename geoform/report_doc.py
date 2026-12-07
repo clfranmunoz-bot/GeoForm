@@ -27,7 +27,7 @@ ROW = 0.235                      # alto de fila de tabla
 CH = 0.066                       # ancho medio de un carácter a 8 pt (para repartir columnas)
 CLASS_COLORS = {"Medido": theme.SERIES[6], "Indicado": theme.AMBER, "Inferido": theme.RED}
 MODELS = {"spherical": "Esférico", "exponential": "Exponencial", "gaussian": "Gaussiano", "hole_effect": "Efecto hoyo"}
-METHODS = {"kriging": "Kriging ordinario", "simple_kriging": "Kriging simple", "idw": "Inverso de la distancia", "nearest": "Vecino más cercano"}
+METHODS = {"kriging": "Kriging ordinario", "simple_kriging": "Kriging simple", "universal_kriging": "Kriging universal (deriva lineal)","idw": "Inverso de la distancia", "nearest": "Vecino más cercano"}
 MONTHS = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre",
           "noviembre", "diciembre")
 SWATH = (("Este X", 25), ("Norte Y", 25), ("Elevación Z", 20))  # franjas (m) como en la pestaña Estadística

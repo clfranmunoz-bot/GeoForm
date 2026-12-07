@@ -334,6 +334,17 @@ class Variogram:
                 f"major={self.range_major:.0f} m, ratios={self.aniso_ratios}")
 
 
+def search_kwargs(s, hole_ids=None):
+    """cfg["search"] -> parámetros de búsqueda del kriging. Claves opcionales "octant" (máx. de muestras por octante)
+    y "per_hole" (máx. por sondaje; usa hole_ids): ausentes o 0 = sin límite, la búsqueda de siempre."""
+    kw = dict(n_neighbors=s["max"], min_samples=s["min"], search_radii=s["radii"])
+    if s.get("octant"):
+        kw["max_per_octant"] = int(s["octant"])
+    if s.get("per_hole"):
+        kw.update(max_per_hole=int(s["per_hole"]), hole_ids=hole_ids)
+    return kw
+
+
 def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10.0), vario=None, method="kriging",
                        search=None):
     """Bloques regulares dentro del sólido `domain` del GeoModel, estimados con
@@ -354,11 +365,13 @@ def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10
     centers = np.asarray(vox.cell_centers().points)
     mask = model.label_at(centers) == k
     grade = np.full(len(centers), np.nan)
-    if method in ("kriging", "simple_kriging"):  # simple: media conocida = media de los compósitos del dominio
+    if method in ("kriging", "simple_kriging", "universal_kriging"):  # simple: media = la de los compósitos del dominio
         kw = vario.kriging_kwargs() if vario is not None else {}
+        if method == "universal_kriging":  # deriva lineal (kriging.universal_kriging_3d)
+            kw["drift"] = 1
         s = search or {"min": 1, "max": 24, "radii": None}
         grade[mask] = (simple_kriging_3d if method == "simple_kriging" else ordinary_kriging_3d)(
-            xyz, vals, centers[mask], n_neighbors=s["max"], min_samples=s["min"], search_radii=s["radii"], **kw)
+            xyz, vals, centers[mask], **search_kwargs(s, hole_ids), **kw)
     elif method == "nearest":  # vecino más cercano (polígonos 3D): sin suavizado, referencia de sesgo
         from scipy.spatial import cKDTree
         grade[mask] = vals[cKDTree(xyz).query(centers[mask])[1]]
@@ -405,7 +418,7 @@ def classify(xyz, vals, hole_ids, centers, mask, vario, n=3, n_holes=None, k=3, 
     if vario is not None:
         kw = vario.kriging_kwargs()
         if search is not None:
-            kw.update(n_neighbors=search["max"], min_samples=search["min"], search_radii=search["radii"])
+            kw.update(search_kwargs(search, hole_ids))
         _, krig_var = ordinary_kriging_3d_variance(xyz, vals, centers[mask], **kw)
         # Normalizar varianza por sill
         rel_var = krig_var / max(sill, 1e-9)
@@ -428,10 +441,11 @@ def classify(xyz, vals, hole_ids, centers, mask, vario, n=3, n_holes=None, k=3, 
     return out
 
 
-def indicator_kriging(xyz, vals, targets, cutoff, vario, search=None):
+def indicator_kriging(xyz, vals, targets, cutoff, vario, search=None, hole_ids=None):
     """Kriging de indicadores: P(ley ≥ cutoff) en `targets`. Indicador 1[ley ≥ cutoff] de los compósitos, su propio
     variograma (ajustado con el modelo, la orientación y las razones de `vario`, el de la ley) y kriging ordinario con
-    la búsqueda `search` de domain_block_model; recortado a [0, 1] (los pesos negativos lo sacan del rango).
+    la búsqueda `search` de domain_block_model (hole_ids: sondaje de cada compósito, para "per_hole"); recortado a
+    [0, 1] (los pesos negativos lo sacan del rango).
     -> (M,) probabilidades (NaN donde la búsqueda no junta el mínimo de compósitos)."""
     ind = (np.asarray(vals, float) >= cutoff).astype(float)
     if ind.min() == ind.max():  # todos sobre o todos bajo el corte: sin varianza que ajustar
@@ -439,8 +453,7 @@ def indicator_kriging(xyz, vals, targets, cutoff, vario, search=None):
     iv = Variogram(xyz, ind, model=vario.model_type, bearing=vario.bearing, plunge=vario.plunge, dip=vario.dip,
                    aniso_ratios=vario.aniso_ratios)
     s = search or {"min": 1, "max": 24, "radii": None}
-    p = ordinary_kriging_3d(xyz, ind, targets, n_neighbors=s["max"], min_samples=s["min"], search_radii=s["radii"],
-                            **iv.kriging_kwargs())
+    p = ordinary_kriging_3d(xyz, ind, targets, **search_kwargs(s, hole_ids), **iv.kriging_kwargs())
     return np.clip(p, 0.0, 1.0)
 
 
@@ -563,23 +576,26 @@ def swath(xyz, vals, blocks, axis, width):
     return tuple(np.array(r) for r in zip(*rows))
 
 
-def cross_validate(xyz, vals, vario=None, n=300, seed=0, search=None, method="kriging", mean=None):
+def cross_validate(xyz, vals, vario=None, n=300, seed=0, search=None, method="kriging", mean=None, hole_ids=None):
     """Validación cruzada (dejar uno fuera) del kriging en `n` compósitos al azar, con la búsqueda `search`
-    de domain_block_model (None = 24 vecinos sin radio). method "simple_kriging": kriging simple con media
-    `mean` fija (None = media de `vals`); otro método (idw, nearest) se valida con kriging ordinario.
+    de domain_block_model (None = 24 vecinos sin radio; hole_ids para "per_hole"). method "simple_kriging": kriging simple con media
+    `mean` fija (None = media de `vals`); "universal_kriging": con deriva lineal; otro método (idw, nearest) se valida con kriging ordinario.
     -> (real, estimado, {sesgo, R, RMSE}) solo de los estimados; los que la búsqueda deja sin estimar (NaN)
     se excluyen y se cuentan en la clave extra "sin estimar"."""
     idx = np.random.default_rng(seed).choice(len(vals), size=min(n, len(vals)), replace=False)
     kw = vario.kriging_kwargs() if vario is not None else {}
     if method == "simple_kriging":
         kw["mean"] = float(np.mean(vals)) if mean is None else float(mean)
+    if method == "universal_kriging":
+        kw["drift"] = 1
     s = search or {"min": 1, "max": 24, "radii": None}
     est = np.empty(len(idx))
     keep = np.ones(len(vals), bool)
+    holes = None if hole_ids is None else np.asarray(hole_ids)
     for j, i in enumerate(idx):
         keep[i] = False
-        est[j] = ordinary_kriging_3d(xyz[keep], vals[keep], xyz[i:i + 1], n_neighbors=s["max"], min_samples=s["min"],
-                                     search_radii=s["radii"], **kw)[0]
+        est[j] = ordinary_kriging_3d(xyz[keep], vals[keep], xyz[i:i + 1], **search_kwargs(
+            s, None if holes is None else holes[keep]), **kw)[0]
         keep[i] = True
     ok = np.isfinite(est)
     real, est = vals[idx][ok], est[ok]
@@ -812,6 +828,31 @@ def demo():
                          search={"min": 1, "max": 24, "radii": [5.0, 5.0, 5.0]})) == [3, 3, 3]
     assert list(classify(cxyz, cval, chid, pts, np.ones(3, bool), vstub, n=3, n_holes=5, k=3,
                          search={"min": 1, "max": 16, "radii": None})) == list(cls)
+
+    # búsqueda por octantes y por sondaje (2026-12-07): claves en 0 = la de siempre (bit a bit); activas, la xval
+    # dejando uno fuera es el kriging restringido directo (sondaje del compósito i en hids[keep])
+    assert search_kwargs(dflt) == dict(n_neighbors=24, min_samples=1, search_radii=None)
+    x0 = cross_validate(ax, av, ga, n=200, search={**dflt, "octant": 0, "per_hole": 0})
+    assert np.array_equal(x0[1], xa[1]) and x0[2] == xa[2]
+    hids, so = np.arange(len(av)) // 8, {**dflt, "octant": 2, "per_hole": 3}
+    xo = cross_validate(ax, av, ga, n=10, search=so, hole_ids=hids)
+    direct = []
+    for i in np.random.default_rng(0).choice(len(av), 10, replace=False):
+        keep[:] = True
+        keep[i] = False
+        direct.append(ordinary_kriging_3d(ax[keep], av[keep], ax[i:i + 1], n_neighbors=24, max_per_octant=2,
+                                          max_per_hole=3, hole_ids=hids[keep], **ga.kriging_kwargs())[0])
+    keep[:] = True
+    assert np.allclose(xo[1], direct, atol=1e-12) and not np.allclose(xo[1], cross_validate(ax, av, ga, n=10)[1])
+    # kriging universal en la xval: = universal_kriging_3d dejando uno fuera, distinto del ordinario
+    from .kriging import universal_kriging_3d
+    xu = cross_validate(ax, av, ga, n=10, method="universal_kriging")
+    direct = []
+    for i in np.random.default_rng(0).choice(len(av), 10, replace=False):
+        keep[i] = False
+        direct.append(universal_kriging_3d(ax[keep], av[keep], ax[i:i + 1], n_neighbors=24, **ga.kriging_kwargs())[0])
+        keep[i] = True
+    assert np.allclose(xu[1], direct, atol=1e-12) and not np.allclose(xu[1], cross_validate(ax, av, ga, n=10)[1])
 
     print(f"estimation: OK  {v}\n  validación cruzada RMSE: isótropo {rmse['iso']:.3f}, bien orientado "
           f"{rmse['bien']:.3f}, girado 90° {rmse['girado']:.3f}; búsqueda chica: {np.isnan(small).sum()} sin estimar")
