@@ -15,7 +15,8 @@ from matplotlib.ticker import MultipleLocator
 
 from . import scene
 from .model import hole_path
-from .section2d import _chord, hole_traces, section_grid
+from .section2d import (_chord, fence_grid, fence_project, fence_segments, fence_traces, fence_xy, hole_traces,
+                        section_grid)
 
 PAGE = (297.0, 210.0)          # A4 apaisado (mm)
 MARGIN = 8.0                   # marco de la lámina (mm)
@@ -75,14 +76,25 @@ def _locator(p, sec, ax):
     c = np.array([v[:2] for v in p.collars.values()], float).reshape(-1, 2)
     ax.plot(c[:, 0], c[:, 1], ".", ms=1.6, color=MUTED, gid="collares")
     for s in p.cfg["sections"]:
-        if s != sec:
-            ax.plot(*np.transpose(_ends(s, b)), color="#9e9e9e", lw=0.4, gid="contexto")
-    e = _ends(sec, b)
-    ax.plot(*np.transpose(e), color=INK, lw=1.4, solid_capstyle="butt", gid="traza")
-    u = (e[1] - e[0]) / max(np.linalg.norm(e[1] - e[0]), 1e-9)
-    for pt, k, lab in ((e[0], -1, "A"), (e[1], 1, "A'")):  # rótulo por fuera del extremo
-        ax.annotate(lab, pt, xytext=k * 6 * u, textcoords="offset points", ha="center", va="center",
-                    fontsize=7, fontweight="bold")
+        if s != sec:  # una quebrada, con su polilínea completa
+            ax.plot(*np.transpose(s["points"] if s.get("points") else _ends(s, b)), color="#9e9e9e", lw=0.4,
+                    gid="contexto")
+    if sec.get("points"):  # quebrada: la polilínea con sus vértices A, B, C… A'
+        e = np.array(sec["points"], float)
+        ax.plot(*e.T, color=INK, lw=1.4, marker="o", ms=1.8, gid="traza")
+        labs = ["A", *(chr(ord("B") + i) for i in range(len(e) - 2)), "A'"]
+        for i, (pt, lab) in enumerate(zip(e, labs)):
+            u = e[min(i + 1, len(e) - 1)] - e[max(i - 1, 0)]  # rótulo a un lado de la línea (normal local)
+            u = np.array([-u[1], u[0]]) / max(np.linalg.norm(u), 1e-9)
+            ax.annotate(lab, pt, xytext=6 * u, textcoords="offset points", ha="center", va="center",
+                        fontsize=7, fontweight="bold")
+    else:
+        e = _ends(sec, b)
+        ax.plot(*np.transpose(e), color=INK, lw=1.4, solid_capstyle="butt", gid="traza")
+        u = (e[1] - e[0]) / max(np.linalg.norm(e[1] - e[0]), 1e-9)
+        for pt, k, lab in ((e[0], -1, "A"), (e[1], 1, "A'")):  # rótulo por fuera del extremo
+            ax.annotate(lab, pt, xytext=k * 6 * u, textcoords="offset points", ha="center", va="center",
+                        fontsize=7, fontweight="bold")
     ax.set_xticks([lo[0], hi[0]], [_n(lo[0]), _n(hi[0])])
     ax.set_yticks([lo[1], hi[1]], [_n(lo[1]), _n(hi[1])], rotation=90, va="center")
     ax.tick_params(labelsize=5.5, length=1.5, pad=1.5, left=False, labelleft=False, right=True, labelright=True)
@@ -108,7 +120,12 @@ def _sheet(p, sec, page, n):
         return [x / W, y / Hp, w / W, h / Hp]
 
     normal, o, along = scene.section_plane(sec, m.grid.bounds)
-    H, E, P = section_grid(m, o, along, n)
+    fence = sec.get("points")  # quebrada: corte desplegado, h = distancia acumulada desde A
+    if fence:
+        segs = fence_segments(fence, m.grid.bounds)
+        H, E, P, breaks = fence_grid(m, fence, n)
+    else:
+        H, E, P = section_grid(m, o, along, n)
     x0 = P[0] * [1, 1, 0]  # extremo izquierdo de la línea (section_grid lleva el punto a la planta)
     hh, shp = H - H[0, 0], H.shape
     t = m.field_at(m.surfaces["Topografía"], P).reshape(shp)  # > 0 bajo la topografía
@@ -153,14 +170,21 @@ def _sheet(p, sec, page, n):
 
     # sondajes a menos del ancho, proyectados; color = litología registrada (contraste con el modelo)
     outline = [patheffects.Stroke(linewidth=2.8, foreground=INK), patheffects.Normal()]
-    for q, lith in hole_traces(p, x0, normal, sec["width"]):
-        ax.plot((q[:, :2] - x0[:2]) @ along[:2], q[:, 2], lw=2.0, solid_capstyle="butt", zorder=4,
+    traces = ([(he[:, 0], he[:, 1], lith) for he, lith in fence_traces(p, segs, sec["width"])] if fence else
+              [((q[:, :2] - x0[:2]) @ along[:2], q[:, 2], lith) for q, lith in hole_traces(p, x0, normal, sec["width"])])
+    for hq, eq, lith in traces:
+        ax.plot(hq, eq, lw=2.0, solid_capstyle="butt", zorder=4,
                 color=scene.unit_color(p, lith) if lith in p.units else "#9e9e9e", path_effects=outline)
     collars = []  # nombre sobre el collar de los sondajes que nacen dentro del ancho
     for hid, (x, y, z, az, dip) in p.collars.items():
         c = hole_path(x, y, z, az, dip, p.surveys.get(hid, []))[1][0]
-        hc = (c[:2] - x0[:2]) @ along[:2]
-        if abs((c - x0) @ normal) < sec["width"] and 0 <= hc <= dx:
+        if fence:
+            hc, near = fence_project(segs, c, sec["width"])
+            hc, near = hc[0], near[0]
+        else:
+            hc = (c[:2] - x0[:2]) @ along[:2]
+            near = abs((c - x0) @ normal) < sec["width"]
+        if near and 0 <= hc <= dx:
             collars.append((hc, -c[2], hid))
     last = -np.inf
     for hc, zc, hid in sorted(collars):
@@ -169,6 +193,14 @@ def _sheet(p, sec, page, n):
             last = hc
     sym.append(Line2D([], [], color="#c8c8c8", lw=2.0, path_effects=outline,
                       label=f"Sondaje a ±{sec['width']:g} m, proyectado\n(color = litología registrada)"))
+    if fence:  # quiebres: línea punteada vertical y letra B, C… entre A y A'
+        for b, lab in zip(breaks, (chr(ord("B") + i) for i in range(len(breaks)))):
+            j = int(np.argmin(np.abs(hh[0] - b)))  # hasta la topografía: no tacha el nombre de un collar en el quiebre
+            ax.plot([b, b], [y0, E[t[:, j] > 0, j].max() if (t[:, j] > 0).any() else y1], color=INK, lw=0.8,
+                    ls=(0, (3, 2)), zorder=4.5)
+            ax.annotate(lab, (b, 1), xycoords=("data", "axes fraction"), xytext=(0, 11), textcoords="offset points",
+                        ha="center", va="bottom", fontsize=12, fontweight="bold")
+        sym.append(Line2D([], [], color=INK, lw=0.8, ls=(0, (3, 2)), label="Quiebre de la sección"))
 
     # ejes en metros con grilla fina, cota a ambos lados, extremos de la línea con rumbo y coordenadas
     step = _nice(20 * N / 1000, (1, 2, 2.5, 5))  # 20 a 40 mm entre líneas principales
@@ -183,7 +215,12 @@ def _sheet(p, sec, page, n):
     ax.set_xlabel("Distancia a lo largo de la sección (m)", fontsize=8)
     ax.set_ylabel("Cota (m)", fontsize=8)
     a = float(sec["azimuth"])
-    for xa, ha, bearing, pt in ((0, "left", a + 180, x0), (1, "right", a, x0 + along * dx)):
+    ends = ((0, "left", a + 180, x0), (1, "right", a, x0 + along * dx))
+    if fence:  # rumbo del 1.er y del último tramo que cortan el modelo
+        k = np.flatnonzero(segs[2] > 0)
+        az = np.degrees(np.arctan2(segs[1][:, 0], segs[1][:, 1])) % 360
+        ends = ((0, "left", az[k[0]] + 180, x0), (1, "right", az[k[-1]], fence_xy(segs, dx)[0]))
+    for xa, ha, bearing, pt in ends:
         ax.annotate(f"A  {_rumbo(bearing)}" if xa == 0 else f"{_rumbo(bearing)}  A'", (xa, 1), xycoords="axes fraction", xytext=(0, 11), textcoords="offset points",
                     ha=ha, va="bottom", fontsize=12, fontweight="bold")
         ax.annotate(f"X {_n(pt[0])} · Y {_n(pt[1])}", (xa, 1), xycoords="axes fraction", xytext=(0, 3),
@@ -219,6 +256,9 @@ def _sheet(p, sec, page, n):
             ("Ancho proyección", f"±{sec['width']:g} m de la sección"),
             ("Escala", f"1:{_n(N)} (A4 al 100 %)"), ("Exag. vertical", "ninguna (1:1)"),
             ("Fecha", datetime.date.today().isoformat()), ("Hoja", f"{page[0]} de {page[1]}" if page else "1 de 1")]
+    if fence:  # mismas filas (alto fijo del cajetín): punto y azimut pasan a tipo y rumbos de los tramos
+        rows[2:4] = [("Tipo", f"Quebrada, {len(fence) - 1} tramos, {_n(dx)} m"),
+                     ("Azimut tramos", ", ".join(f"{v:.0f}°" for v in az))]
     nr = len(rows) + 1
     tb = fig.add_axes(box(COLUMN, MARGIN, PAGE[0] - MARGIN - COLUMN, 5.2 * nr))
     tb.set_xlim(0, 1)
@@ -351,6 +391,42 @@ def demo():
         assert export_sections_pdf(p, secs, os.path.join(tmp, "s.pdf")) == 3
         with open(os.path.join(tmp, "s.pdf"), "rb") as fh:
             assert fh.read(4) == b"%PDF"
+    # -- sección quebrada: desplegada a 1:N, quiebres B y C, cajetín y polilínea completa en la ubicación ----
+    from .section2d import fence_section
+
+    pts = [[lo[0] + 60, lo[1] + 120], [lo[0] + 330, lo[1] + 120], [lo[0] + 330, lo[1] + 450], [lo[0] + 520, lo[1] + 500]]
+    fs = fence_section("Quebrada", pts, 25)
+    segs = fence_segments(pts, b)
+    assert np.allclose(segs[2], [270, 330, np.hypot(190, 50)])
+    fig = section_sheet(p, fs, (2, 2))
+    ax = fig.axes[0]
+    fig.draw_without_rendering()
+    N = float(re.search(r"1:([\d.]+)", fig.axes[1].texts[-1].get_text()).group(1).replace(".", ""))
+    (x0, y0), (x1, y1) = ax.transData.transform([(0, 0), (100, 100)])
+    assert np.isclose(x1 - x0, y1 - y0, rtol=1e-6) and np.isclose((x1 - x0) / fig.dpi * 0.0254 * N, 100.0, rtol=1e-3)
+    assert np.isclose(ax.get_xlim()[1], segs[2].sum())  # eje horizontal = largo desplegado
+    dashed = [ln for ln in ax.lines if ln.get_linestyle() not in ("-", "None")]
+    assert np.allclose([ln.get_xdata()[0] for ln in dashed], [270, 600]), dashed
+    assert {"B", "C"} <= {t.get_text() for t in ax.texts}
+    cells = [t.get_text() for t in fig.axes[2].texts]
+    assert f"Quebrada, 3 tramos, {segs[2].sum():.0f} m" in cells and "90°, 0°, 75°" in cells, cells
+    loc = fig.axes[3]
+    tr = [ln for ln in loc.lines if ln.get_gid() == "traza"]
+    assert len(tr) == 1 and np.allclose(tr[0].get_xydata(), pts)  # tantos vértices como la polilínea
+    assert [t.get_text() for t in loc.texts][:4] == ["A", "B", "C", "A'"], loc.texts
+    boxes = [fig.legends[0].get_window_extent(), fig.legends[1].get_window_extent(), loc.get_tightbbox(),
+             ax.get_tightbbox(), fig.axes[1].get_tightbbox()]
+    assert not any(boxes[i].overlaps(boxes[j]) for i in range(5) for j in range(i + 1, 5))
+    # la recta S-01 del plano de ubicación ve la quebrada como contexto (polilínea gris completa)
+    p.cfg["sections"] = [secs[1], fs]
+    ctx = [ln for ln in section_sheet(p, secs[1]).axes[3].lines if ln.get_gid() == "contexto"]
+    assert len(ctx) == 1 and np.allclose(ctx[0].get_xydata(), pts)
+    with tempfile.TemporaryDirectory() as tmp:  # recta + quebrada en un mismo PDF
+        assert export_sections_pdf(p, [secs[1], fs], os.path.join(tmp, "f.pdf")) == 2
+        with open(os.path.join(tmp, "f.pdf"), "rb") as fh:
+            raw = fh.read()
+        assert raw.startswith(b"%PDF") and len(re.findall(rb"/Type\s*/Page\b", raw)) == 2
+    print(f"section_sheet: OK  quebrada de 3 tramos ({segs[2].sum():,.0f} m) a 1:{N:,.0f}")
     print(f"section_sheet: OK  3 láminas, {units}, PDF de {len(data) / 1024:.0f} kB")
 
 

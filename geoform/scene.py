@@ -275,6 +275,12 @@ def section_faces(project, normal, origin):
     sl = g.slice(normal=normal, origin=origin)
     if not sl.n_points:
         return []
+    return unit_faces(project, sl)
+
+
+def unit_faces(project, sl):
+    """Caras por unidad de una superficie de corte con los campos "topo" y "s:<unidad>" en sus puntos
+    (el plano de section_faces o el corte desplegado de una sección quebrada)."""
     sl = sl.clip_scalar(scalars="topo", value=0.0, invert=False)
     out = []
     for u in project.units:
