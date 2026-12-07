@@ -187,7 +187,9 @@ class Variogram:
 
     def __init__(self, xyz, vals, lag=None, n_structures=1, model="spherical",
                  bearing=0.0, plunge=0.0, dip=0.0, aniso_ratios=(1.0, 1.0, 1.0), manual=None):
-        """manual = (nugget, meseta total, alcance mayor): manda sobre el ajuste (modo manual)."""
+        """manual = (nugget, meseta total, alcance mayor): manda sobre el ajuste (modo manual). Con 5 valores
+        (…, meseta parcial 2.ª, alcance 2.ª) fija dos estructuras: la 1.ª toma meseta − nugget − meseta 2.ª.
+        Las dos estructuras comparten modelo, orientación y razones de anisotropía."""
         self.var = float(np.var(vals))
         self.model_type = model
         ext = float(np.ptp(xyz, axis=0).max())
@@ -210,17 +212,24 @@ class Variogram:
         self.structures = self._fit_nested(*self.omni)
         if manual is not None:  # vacío (None) = el valor ajustado
             n0, s0, r0 = self.structures[0]
-            nug, sill, rng = (float(m if m is not None else f) for m, f in zip(manual, (n0, n0 + s0, r0)))
-            if not (0 <= nug < sill and rng > 0):
-                raise ValueError(f"Variograma manual inválido: nugget {nug:g}, meseta {sill:g}, alcance {rng:g} "
-                                 "(se pide 0 ≤ nugget < meseta y alcance > 0)")
-            self.structures = [(nug, sill - nug, rng)]  # (nugget, meseta parcial, alcance)
+            fit = [n0, n0 + sum(s[1] for s in self.structures), r0]  # una estructura: n0 + s0, como siempre
+            if len(manual) > 3:  # 2.ª estructura ajustada; si el ajuste dio una sola: la mitad de su meseta, el doble de alcance
+                fit += self.structures[1][1:] if len(self.structures) > 1 else [s0 / 2, 2 * r0]
+            nug, sill, rng, *st2 = (float(m if m is not None else f) for m, f in zip(manual, fit))
+            s2, r2 = st2 or (0.0, None)
+            if not (0 <= nug < sill and rng > 0 and (r2 is None or (0 < s2 < sill - nug and r2 > 0))):
+                raise ValueError(f"Variograma manual inválido: nugget {nug:g}, meseta {sill:g}, alcance {rng:g}"
+                                 + (f", 2.ª estructura meseta {s2:g} alcance {r2:g}" if r2 is not None else "")
+                                 + " (se pide 0 ≤ nugget < meseta, nugget + meseta 2.ª < meseta y alcances > 0)")
+            self.structures = [(nug, sill - nug - s2, rng)]  # (nugget, meseta parcial, alcance)
+            if r2 is not None:
+                self.structures.append((0.0, s2, r2))
 
         # Parámetros principales (primera estructura)
         self.nugget = self.structures[0][0] if self.structures else 0.0
         self.sill = sum(s[1] for s in self.structures) + self.nugget
         self.ranges = np.array([s[2] for s in self.structures]) if self.structures else np.array([self.lag * 3])
-        self.range_major = self.ranges[0]
+        self.range_major = self.ranges.max()  # anidado: alcance de la estructura más larga (una estructura: la misma)
         
         # Rangos aparentes en direcciones cardinales (para compatibilidad)
         self.range_h = self.range_major * self.aniso_ratios[0]
@@ -379,10 +388,9 @@ def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10
         grade[mask] = idw(xyz, vals, centers[mask], n_neighbors=12)
     vox.cell_data["grade"] = grade
     vox.cell_data["domain"] = mask.astype(np.uint8)
-    # la clasificación usa la búsqueda solo si el usuario la cambió: por defecto su varianza usa 16 vecinos, no 24
-    cs = search if search and search != {"min": 1, "max": 24, "radii": None} else None
+    # la clasificación usa la misma búsqueda que el kriging y la xval (decisión del usuario, 2026-12-07)
     vox.cell_data["class"] = classify(xyz, vals, hole_ids, centers, mask & np.isfinite(grade), vario, n=3, n_holes=5, k=3,
-                                      search=cs)
+                                      search=search or {"min": 1, "max": 24, "radii": None})
     return vox
 
 
@@ -853,6 +861,29 @@ def demo():
         direct.append(universal_kriging_3d(ax[keep], av[keep], ax[i:i + 1], n_neighbors=24, **ga.kriging_kwargs())[0])
         keep[i] = True
     assert np.allclose(xu[1], direct, atol=1e-12) and not np.allclose(xu[1], cross_validate(ax, av, ga, n=10)[1])
+    # dos escalas: el kriging con las 2 estructuras ajustadas difiere del de una estructura ajustada
+    tq = r7.uniform(0, 400, (40, 3))
+    v1 = Variogram(x2, y2)
+    assert len(v2.structures) == 2 and not np.allclose(ordinary_kriging_3d(x2, y2, tq, n_neighbors=24, **k2),
+                                                      ordinary_kriging_3d(x2, y2, tq, n_neighbors=24, **v1.kriging_kwargs()),
+                                                      atol=1e-3)
+    # 2 estructuras fijadas a mano (5 valores): exactas; la 1.ª toma meseta − nugget − meseta 2.ª; alcance mayor =
+    # el de la más larga; un valor None toma el de la 2.ª ajustada; meseta 2.ª ≥ meseta − nugget es inválida
+    m2 = Variogram(x2, y2, n_structures=2, manual=(0.05, 0.6, 20.0, 0.3, 150.0))
+    assert m2.structures == [(0.05, 0.6 - 0.05 - 0.3, 20.0), (0.0, 0.3, 150.0)], m2.structures
+    assert np.isclose(m2.nugget + sum(s for _n, s, _r in m2.structures), m2.sill) and m2.sill == 0.6
+    assert m2.range_major == 150.0 and m2.kriging_kwargs()["structures"] == [(0.6 - 0.05 - 0.3, 20.0), (0.3, 150.0)]
+    assert Variogram(x2, y2, n_structures=2, manual=(0.05, 0.6, 20.0, None, None)).structures[1] == v2.structures[1]
+    try:
+        Variogram(x2, y2, n_structures=2, manual=(0.05, 0.6, 20.0, 0.55, 150.0))
+        raise AssertionError("nugget + meseta 2.ª ≥ meseta debe fallar")
+    except ValueError:
+        pass
+    # curva del modelo de la pestaña (meseta − cov): con una estructura = nugget + (meseta − nugget)·modelo, γ(0) = 0
+    hh = np.linspace(0, 400, 50)
+    assert np.allclose(v.sill - v.cov(hh), (v.nugget + (v.sill - v.nugget) * v._single_model(hh, v.range_major)) * (hh > 0))
+    assert np.allclose(m2.sill - m2.cov(hh), (0.05 + 0.25 * spherical(hh, 0, 1, 20.0) + 0.3 * spherical(hh, 0, 1, 150.0))
+                       * (hh > 0))
 
     print(f"estimation: OK  {v}\n  validación cruzada RMSE: isótropo {rmse['iso']:.3f}, bien orientado "
           f"{rmse['bien']:.3f}, girado 90° {rmse['girado']:.3f}; búsqueda chica: {np.isnan(small).sum()} sin estimar")

@@ -189,9 +189,12 @@ class Project:
         self.all_comp = domain_composites(self.collars, self.surveys, self.intervals, self.assays,
                                           None, self.cfg["composite"])[:2]
         vc = self.cfg["variogram"]
+        # claves opcionales (falta = 1 estructura): "structures" 1 | 2 y, en manual, "sill2"/"range2" de la 2.ª
+        ns = int(vc.get("structures", 1))
+        man = (vc["nugget"], vc["sill"], vc["range"]) + ((vc.get("sill2"), vc.get("range2")) if ns > 1 else ())
         self.vario = Variogram(xyz, vals, model=vc["model"], bearing=vc["bearing"], plunge=vc["plunge"], dip=vc["dip"],
-                               aniso_ratios=(1.0, *vc["ratios"]),
-                               manual=(vc["nugget"], vc["sill"], vc["range"]) if vc["mode"] == "manual" else None)
+                               aniso_ratios=(1.0, *vc["ratios"]), n_structures=ns,
+                               manual=man if vc["mode"] == "manual" else None)
         self.log(f"Variograma ({len(vals)} compósitos en {dom or 'todo'}): {self.vario}")
         if dom:
             from .estimation import cross_validate, soft_boundary_composites
@@ -773,12 +776,54 @@ def demo():
     print(f"kriging universal: ley media {np.nanmean(gu):.4f} (ordinario {np.nanmean(gd):.4f}), correlación "
           f"{r_uk:.4f}, xval RMSE {q.xval[2]['RMSE']:.4f} (ordinario {p.xval[2]['RMSE']:.4f}), "
           f"{int((gu[ok] == gd[ok]).sum())} bloques con ordinario (vecinos sin deriva definida), estimación {t_uk:.1f} s")
+    # variograma de dos estructuras (cfg["variogram"]["structures"]); deja p y p.cfg como estaban
+    saved, path0 = dict(p.cfg), p.path
+    st0 = (p.blocks, p.xval, p.vario, p.pit, p.sims, p.grade_shells)
+    b0, cls0 = p.blocks.cell_data["grade"], p.blocks.cell_data["class"]
+    p.cfg.update(grade_shells=[], simulations=0)  # más rápido; no cambian leyes, clases ni xval
+    msgs = []
+    p.log = msgs.append
+    # (a) "structures": 1 explícito = sin la clave (bit a bit: variograma, leyes, clases y xval)
+    p.cfg["variogram"] = {**DEFAULTS["variogram"], "structures": 1}
+    p.estimate()
+    assert (p.vario.nugget, p.vario.sill, p.vario.range_major) == (st0[2].nugget, st0[2].sill, st0[2].range_major)
+    assert np.array_equal(p.blocks.cell_data["grade"], b0, equal_nan=True) and np.array_equal(p.blocks.cell_data["class"], cls0)
+    assert p.xval[2] == st0[1][2], (p.xval[2], st0[1][2])
+    # (b) automático con 2: dos estructuras ajustadas que llegan al kriging y que el log y el reporte listan. El demo
+    # tiene una sola escala: el ajuste da dos esféricos de ~130 m cuya suma = el de una estructura (misma meseta, leyes
+    # casi iguales); que el kriging cambie con dos escalas reales se prueba en estimation.demo
+    p.cfg["variogram"] = {**DEFAULTS["variogram"], "structures": 2}
+    msgs.clear()
+    p.estimate()
+    v2s = p.vario.structures
+    assert len(v2s) == 2 and "structures" in p.vario.kriging_kwargs(), v2s
+    assert np.isclose(p.vario.sill, st0[2].sill, rtol=1e-3) and np.allclose([r for *_, r in v2s], 130.08, rtol=1e-3), v2s
+    assert np.allclose(p.blocks.cell_data["grade"], b0, equal_nan=True, rtol=1e-3), np.nanmean(p.blocks.cell_data["grade"])
+    tags = [f"sill={s:.4f}, range={r:.0f}" for _n, s, r in v2s]
+    assert all(t in "\n".join(msgs) and t in p.report() for t in tags), (tags, msgs[:2])
+    # (c) manual con 2 fijadas: estructuras exactas y nugget + Σ mesetas parciales = meseta
+    man2 = {**DEFAULTS["variogram"], "mode": "manual", "nugget": 0.03, "sill": 0.17, "range": 40.0,
+            "structures": 2, "sill2": 0.08, "range2": 160.0}
+    p.cfg["variogram"] = man2
+    p.estimate()
+    assert p.vario.structures == [(0.03, 0.17 - 0.03 - 0.08, 40.0), (0.0, 0.08, 160.0)], p.vario.structures
+    assert np.isclose(p.vario.nugget + sum(s for _n, s, _r in p.vario.structures), 0.17) and p.vario.sill == 0.17
+    assert p.vario.range_major == 160.0 and p.vario.range_h == 160.0  # clasificación: alcance de la más larga
+    assert "range=40" in p.report() and "range=160" in p.report()
+    # (d) guardar/abrir conserva las claves; un .geoform sin ellas = una estructura
+    with tempfile.TemporaryDirectory() as tmp:
+        q = Project.open(p.save(os.path.join(tmp, "anidado.geoform")))
+        assert q.cfg["variogram"] == man2, q.cfg["variogram"]
+    p.cfg, p.path = saved, path0
+    p.blocks, p.xval, p.vario, p.pit, p.sims, p.grade_shells = st0
+    p.log = lambda *_: None
+    print(f"variograma anidado (auto, demo): {', '.join(tags)}")
     # validación cruzada y clasificación con cfg["search"] y cfg["method"]: por defecto, los números de antes
     # (2026-12-05: sesgo, R, RMSE; Medido / Indicado / Inferido en t)
     from .estimation import classify, cross_validate
     assert list(p.xval[2]) == ["sesgo", "R", "RMSE"] and np.allclose(
         list(p.xval[2].values()), [0.006802932010766408, 0.7167581128682813, 0.2676751704918641], rtol=1e-9), p.xval[2]
-    assert [t for _c, t, _g, _m in p.classification()] == [4260600.0, 34981200.0, 1606500.0], p.classification()
+    assert [t for _c, t, _g, _m in p.classification()] == [4522500.0, 34981200.0, 1344600.0], p.classification()  # 2026-12-07: con la búsqueda (24 vecinos)
     # búsqueda cambiada + kriging simple: la xval y la clase de los bloques usan esa búsqueda y ese método
     sr = {"min": 4, "max": 20, "radii": [150.0, 90.0, 45.0]}
     p.cfg["search"], p.cfg["method"], p.cfg["simulations"] = sr, "simple_kriging", 0

@@ -781,7 +781,7 @@ class MainWindow(QtWidgets.QMainWindow):
                            label=f"{lab} · experimental")
                 hmax = max(hmax, h.max())
             hh = np.linspace(0, max(hmax, r3[0]) * 1.1, 300)
-            ax.plot(hh, (v.nugget + (v.sill - v.nugget) * v._single_model(hh, r3[k])) * (hh > 0), color=col, zorder=2,
+            ax.plot(hh, v.sill - v.cov(hh / v.aniso_ratios[k]), color=col, zorder=2,  # suma de estructuras (γ(0) = 0)
                     label=f"{lab} · modelo ({r3[k]:.0f} m)")
             ax.axvline(r3[k], color=col, lw=1, ls=(0, (2, 4)), alpha=0.6)
         h, g, n = v.omni  # en el espacio del variograma: distancias equivalentes sobre el eje mayor
@@ -821,7 +821,14 @@ class MainWindow(QtWidgets.QMainWindow):
         model.setCurrentIndex(model.findData(vc["model"]))
         nug = spin(v.nugget, 0, 1e6, 4, 0.01)
         sill = spin(v.sill, 1e-6, 1e6, 4, 0.01)
-        rng = spin(v.range_major, 1, 1e5, 0, 5, " m")
+        rng = spin(v.structures[0][2], 1, 1e5, 0, 5, " m")  # alcance de la 1.ª estructura
+        # variograma anidado: 2.ª estructura con la misma orientación y razones (meseta parcial y alcance propios)
+        nst = QtWidgets.QSpinBox(minimum=1, maximum=2, value=int(vc.get("structures", 1)), objectName="VarioStructures")
+        st2 = v.structures[1] if len(v.structures) > 1 else (0.0, (v.sill - v.nugget) / 2, 2 * v.structures[0][2])
+        sill2 = spin(st2[1], 0, 1e6, 4, 0.01)
+        rng2 = spin(st2[2], 1, 1e5, 0, 5, " m")
+        nst.setToolTip("1 = una estructura; 2 = anidado (suma de dos estructuras con la misma orientación y razones)")
+        sill2.setToolTip("Meseta parcial de la 2.ª estructura; la 1.ª toma meseta − nugget − esta")
         semi = spin(vc["ratios"][0], 0.01, 1, 2, 0.05)
         minor = spin(vc["ratios"][1], 0.01, 1, 2, 0.05)
         bearing = spin(vc["bearing"], 0, 360, 1, 5, "°")
@@ -830,15 +837,24 @@ class MainWindow(QtWidgets.QMainWindow):
         manual_only = (nug, sill, rng)
         for s in manual_only:
             s.setToolTip("En modo automático muestra el valor ajustado; elige «Manual» para fijarlo")
-        mode.currentIndexChanged.connect(lambda _: [s.setEnabled(mode.currentData() == "manual") for s in manual_only])
-        mode.currentIndexChanged.emit(mode.currentIndex())
+
+        def enable(_=None):
+            for s in manual_only:
+                s.setEnabled(mode.currentData() == "manual")
+            for s in (sill2, rng2):
+                s.setEnabled(mode.currentData() == "manual" and nst.value() == 2)
+
+        mode.currentIndexChanged.connect(enable)
+        nst.valueChanged.connect(enable)
+        enable()
         semi.setToolTip("Alcance semi-mayor / mayor (1 = isótropo)")
         minor.setToolTip("Alcance menor / mayor (1 = isótropo)")
         bearing.setToolTip("Azimut del eje mayor desde el norte")
         plunge.setToolTip("Inmersión del eje mayor (positiva hacia abajo)")
         dip.setToolTip("Giro del eje semi-mayor alrededor del mayor")
-        for lab, wid in [("Modo", mode), ("Modelo", model), ("Nugget", nug), ("Meseta (sill)", sill),
-                         ("Alcance mayor", rng), ("Semi-mayor / mayor", semi), ("Menor / mayor", minor),
+        for lab, wid in [("Modo", mode), ("Modelo", model), ("Estructuras", nst), ("Nugget", nug), ("Meseta (sill)", sill),
+                         ("Alcance mayor", rng), ("Meseta parcial 2.ª", sill2), ("Alcance 2.ª", rng2),
+                         ("Semi-mayor / mayor", semi), ("Menor / mayor", minor),
                          ("Azimut eje mayor", bearing), ("Inmersión", plunge), ("Giro (dip)", dip)]:
             f.addRow(lab, wid)
         f.addRow(QtWidgets.QLabel("BÚSQUEDA · ORIENTADA COMO EL VARIOGRAMA", objectName="SectionTitle",
@@ -864,6 +880,11 @@ class MainWindow(QtWidgets.QMainWindow):
             if mode.currentData() == "manual" and nug.value() >= sill.value():
                 QtWidgets.QMessageBox.warning(self, "GeoForm", "El nugget debe ser menor que la meseta.")
                 return
+            two = mode.currentData() == "manual" and nst.value() == 2
+            if two and not (0 < sill2.value() and nug.value() + sill2.value() < sill.value()):
+                QtWidgets.QMessageBox.warning(self, "GeoForm", "La meseta parcial de la 2.ª estructura debe ser > 0 y "
+                                              "nugget + meseta 2.ª menor que la meseta.")
+                return
             if smin.value() > smax.value():
                 QtWidgets.QMessageBox.warning(self, "GeoForm", "El mínimo de muestras supera al máximo.")
                 return
@@ -872,7 +893,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 "mode": mode.currentData(), "model": model.currentData(),
                 "nugget": nug.value() if man else None, "sill": sill.value() if man else None,
                 "range": rng.value() if man else None, "ratios": [semi.value(), minor.value()],
-                "bearing": bearing.value(), "plunge": plunge.value(), "dip": dip.value()}
+                "bearing": bearing.value(), "plunge": plunge.value(), "dip": dip.value(), "structures": nst.value(),
+                "sill2": sill2.value() if two else None, "range2": rng2.value() if two else None}
             r = [s.value() for s in radii]
             self.project.cfg["search"] = {"min": smin.value(), "max": smax.value(),
                                           "radii": [x or 1e9 for x in r] if any(r) else None,  # 0 = sin límite
