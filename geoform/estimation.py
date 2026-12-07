@@ -375,10 +375,9 @@ def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10
         grade[mask] = idw(xyz, vals, centers[mask], n_neighbors=12)
     vox.cell_data["grade"] = grade
     vox.cell_data["domain"] = mask.astype(np.uint8)
-    # la clasificación usa la búsqueda solo si el usuario la cambió: por defecto su varianza usa 16 vecinos, no 24
-    cs = search if search and search != {"min": 1, "max": 24, "radii": None} else None
+    # la clasificación usa la misma búsqueda que el kriging y la xval (decisión del usuario, 2026-12-07)
     vox.cell_data["class"] = classify(xyz, vals, hole_ids, centers, mask & np.isfinite(grade), vario, n=3, n_holes=5, k=3,
-                                      search=cs)
+                                      search=search or {"min": 1, "max": 24, "radii": None})
     return vox
 
 

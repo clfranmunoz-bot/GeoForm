@@ -720,7 +720,7 @@ def demo():
     from .estimation import classify, cross_validate
     assert list(p.xval[2]) == ["sesgo", "R", "RMSE"] and np.allclose(
         list(p.xval[2].values()), [0.006802932010766408, 0.7167581128682813, 0.2676751704918641], rtol=1e-9), p.xval[2]
-    assert [t for _c, t, _g, _m in p.classification()] == [4260600.0, 34981200.0, 1606500.0], p.classification()
+    assert [t for _c, t, _g, _m in p.classification()] == [4522500.0, 34981200.0, 1344600.0], p.classification()  # 2026-12-07: con la búsqueda (24 vecinos)
     # búsqueda cambiada + kriging simple: la xval y la clase de los bloques usan esa búsqueda y ese método
     sr = {"min": 4, "max": 20, "radii": [150.0, 90.0, 45.0]}
     p.cfg["search"], p.cfg["method"], p.cfg["simulations"] = sr, "simple_kriging", 0
