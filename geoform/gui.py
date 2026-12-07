@@ -12,6 +12,7 @@ from pyvistaqt import QtInteractor
 
 from . import scene, theme
 from .estimation import parse_cutoffs
+from .geomodel import check_affects
 from .project import Project
 from .scene import DEFAULT_ON
 
@@ -1558,6 +1559,8 @@ class ParametersDialog(QtWidgets.QDialog):
             self.faults.setItem(r, j, QtWidgets.QTableWidgetItem(f"{v:.1f}" if j else str(v)))
         self.faults.item(r, 0).setData(QtCore.Qt.UserRole, fl.get("points") or [])  # viaja con la fila
         self.faults.setItem(r, 6, QtWidgets.QTableWidgetItem(", ".join(fl.get("affects") or [])))
+        self.faults.item(r, 6).setData(QtCore.Qt.UserRole, fl.get("affects") or [])  # se conserva si el texto no vale
+        self.faults.item(r, 6).setToolTip("Unidades del proyecto: " + ", ".join(self.p.units) + " (vacío = todas)")
 
     def _fault_points(self):
         r = self.faults.currentRow()
@@ -1597,6 +1600,14 @@ class ParametersDialog(QtWidgets.QDialog):
             if self.faults.item(r, 0).data(QtCore.Qt.UserRole):  # sin puntos no se escribe la clave
                 c["faults"][-1]["points"] = self.faults.item(r, 0).data(QtCore.Qt.UserRole)
             aff = [n for u in self.faults.item(r, 6).text().split(",") if u.strip() for n in regroup(u.strip())]
+            bad, moves = check_affects(aff, c["stratigraphy"], c["intrusions"] + c["veins"])
+            if bad:  # nombre que no es unidad: se conserva el «Afecta a» anterior (como los cortes no válidos)
+                aff = [n for u in self.faults.item(r, 6).data(QtCore.Qt.UserRole) or [] for n in regroup(u)]
+                QtWidgets.QMessageBox.warning(self, "GeoForm", f"Falla {v[0]}: «Afecta a» nombra unidades que no "
+                                              f"existen ({', '.join(bad)}). Se conserva el valor anterior.")
+            elif not moves:
+                QtWidgets.QMessageBox.information(self, "GeoForm", f"Falla {v[0]}: con ese «Afecta a» no desplaza "
+                                                  "nada (un contacto se desplaza si sus dos unidades están en la lista).")
             if aff:  # vacío = todas: no se escribe la clave
                 c["faults"][-1]["affects"] = list(dict.fromkeys(aff))
         c["domain"] = None if self.domain.currentIndex() == 0 else regroup(self.domain.currentText())[0]
