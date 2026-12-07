@@ -10,7 +10,8 @@ from . import scene, theme
 from .planning import planned_csv, prognosis
 
 COLS = [("name", "Nombre"), ("x", "X"), ("y", "Y"), ("elev", "Cota"), ("azimuth", "Azimut"),
-        ("dip", "Inclinación"), ("length", "Largo")]
+        ("dip", "Inclinación"), ("length", "Largo"), ("lift", "Levante\n°/100 m"), ("drift", "Deriva\n°/100 m")]
+OPTIONAL = ("lift", "drift")  # vacías o 0 = recto: la clave no se guarda
 
 
 def draw_strip(fig, project, res):
@@ -43,7 +44,8 @@ class PlanningDialog(QtWidgets.QDialog):
         v = QtWidgets.QVBoxLayout(self)
         v.addWidget(QtWidgets.QLabel(
             "Propón sondajes y revisa, antes de perforar, qué unidades del modelo cortarían, a qué largo y con qué ley "
-            "estimada en el dominio. Cota vacía = terreno; inclinación negativa hacia abajo (−90 = vertical).",
+            "estimada en el dominio. Cota vacía = terreno; inclinación negativa hacia abajo (−90 = vertical). "
+            "Desviación esperada (vacía = recto): levante + = el sondaje se aplana; deriva + = gira en sentido horario.",
             objectName="Muted", wordWrap=True))
         h = QtWidgets.QHBoxLayout()
         left = QtWidgets.QVBoxLayout()
@@ -120,14 +122,18 @@ class PlanningDialog(QtWidgets.QDialog):
             self._add([texts[0] + "-b"] + texts[1:])
 
     def _hole(self, r):
-        """Fila -> {name, x, y, elev, azimuth, dip, length}; ValueError si un número no es válido."""
+        """Fila -> {name, x, y, elev, azimuth, dip, length[, lift, drift]}; ValueError si un número no es válido."""
         txt = [(self.t.item(r, j).text().strip() if self.t.item(r, j) else "") for j in range(len(COLS))]
         h = {"name": txt[0] or f"PLAN-{r + 1:02d}"}
         for (k, lab), s in zip(COLS[1:], txt[1:]):
+            if k in OPTIONAL and not s:
+                continue
             try:
                 h[k] = None if k == "elev" and not s else float(s.replace(",", "."))
             except ValueError:
-                raise ValueError(f"Fila {r + 1}: «{lab}» no es un número.") from None
+                raise ValueError(f"Fila {r + 1}: «{lab.replace(chr(10), ' ')}» no es un número.") from None
+            if k in OPTIONAL and h[k] == 0:
+                del h[k]
         if not all(math.isfinite(x) for x in h.values() if isinstance(x, float)) or not h["length"] > 0 \
                 or not -90 <= h["dip"] <= 90:
             raise ValueError(f"Fila {r + 1}: el largo debe ser > 0 y la inclinación entre −90 y 90.")
@@ -207,3 +213,5 @@ def refresh_scene(win):
 def open_planning(win):
     if win.project is not None and win.project.model is not None:
         PlanningDialog(win).exec()
+    else:
+        QtWidgets.QMessageBox.information(win, "GeoForm", "Calcula el modelo primero.")
