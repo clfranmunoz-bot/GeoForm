@@ -157,6 +157,26 @@ Fuente: informe operativo de Leapfrog (FastRBF, interpolantes, flujo, DSL de cá
 ## Bitácora automática
 Cada push a `main` agrega aquí una línea (GitHub Action `.github/workflows/nota.yml`), lo haga quien lo haga. Los pendientes y la bitácora de arriba los actualiza a mano quien cambie el proyecto (ver `AGENTS.md`).
 <!-- commits -->
+- 2026-12-07 · clfranmunoz-bot · `77cf572` Merge pull request #7 from clfranmunoz-bot/tanda4/revision
+- 2026-12-07 · clmun · `90136ba` Informe: textos de planificados y alcances anidados; prueba de la quebrada fuera del modelo
+- 2026-12-07 · clmun · `fcec411` Docs: bitácora y pendientes de la tanda 4
+- 2026-12-07 · clmun · `458aa90` Merge branch 'tanda4/variograma-2' into tanda4/revision
+- 2026-12-07 · clmun · `5c144ac` Merge branch 'tanda4/kriging-avanzado' into tanda4/revision
+- 2026-12-07 · clmun · `f156755` La clasificación usa siempre la búsqueda de cfg["search"]
+- 2026-12-07 · clmun · `f98c232` Kriging universal con deriva lineal (method universal_kriging)
+- 2026-12-07 · clmun · `b6fb01b` Informe: la tabla de envolventes suma tonelaje, ley media, metal y % con ley
+- 2026-12-07 · clmun · `c27adf6` Merge branch 'tanda4/informe' into tanda4/revision
+- 2026-12-07 · clmun · `b63ff1d` El informe PDF/HTML incluye indicadores, envolventes, saltos de falla, borde blando, esferoidal y sondajes planificados
+- 2026-12-07 · clmun · `f946b87` Perfil 2D: quitar asignación repetida
+- 2026-12-07 · clmun · `d6dcd6b` Perfil 2D: una quebrada que ya no corta el modelo vuelve al perfil recto
+- 2026-12-07 · clmun · `437639f` Merge branch 'tanda4/secciones-quebradas' into tanda4/revision
+- 2026-12-07 · clmun · `65b7cfc` Secciones quebradas (fence): corte desplegado en el Perfil 2D y la lámina PDF
+- 2026-12-07 · clmun · `6b04bf0` Variograma de dos estructuras desde cfg y la pestaña Variograma
+- 2026-12-07 · clmun · `599e84d` Merge branch 'tanda4/gui-remates' into tanda4/revision
+- 2026-12-07 · clmun · `4dc5203` Escena 3D sin avisos de VTK y validación de «Afecta a» en Parámetros
+- 2026-12-07 · clmun · `855fcb5` Merge branch 'tanda4/envolventes-ton' into tanda4/revision
+- 2026-12-07 · clmun · `54d7daf` Merge branch 'tanda4/plan-desviacion' into tanda4/revision
+- 2026-12-07 · clmun · `d6ab119` Envolventes de indicador: tonelaje, ley media, metal y exportación de la malla
 - 2026-12-05 · clfranmunoz-bot · `082a654` Merge pull request #6 from clfranmunoz-bot/tanda3/revision
 - 2026-12-05 · clmun · `a50d34a` Docs: la búsqueda también rige la validación cruzada
 - 2026-12-05 · clmun · `f648a68` Merge branch 'tanda3/kriging-anidado' into tanda3/revision; Pendientes y Bitácora de la tanda 3
