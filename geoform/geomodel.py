@@ -167,6 +167,15 @@ def topo_field(dem=None, collars=None):
     return lambda p: p[:, 2] + g(p[:, :2])
 
 
+def check_affects(aff, strat, others=()):
+    """«Afecta a» de una falla contra las unidades del modelo (strat de joven a antigua; others =
+    intrusivos y vetas) → (nombres que no son unidades, ¿desplaza algo?). Vacía = todas = desplaza.
+    Un contacto se desplaza si sus dos unidades están en la lista (GeoModel._affects); intrusivo o veta, si está él."""
+    bad = [u for u in aff if u not in strat and u not in others]
+    moves = not aff or any(u in aff for u in others) or any(x in aff and y in aff for x, y in zip(strat, strat[1:]))
+    return bad, moves
+
+
 class GeoModel:
     """strat: unidades de techo a base (joven -> viejo). intrusions: cuerpos que cortan.
     faults: planos o superficies por puntos (ver fault_field). dem: (xs, ys, Z) en elevación o None."""
@@ -798,6 +807,14 @@ def demo():
     acc_s = float((np.array(ms.units)[ms.label_at(p_m)] == truth[ok]).mean())
     assert acc_s > 0.85, acc_s
     print(f"geomodel: esferoidal acierto {acc_s:.1%} (thin-plate {acc:.1%})")
+    # check_affects (validación de «Afecta a»): strat A/B/C de joven a antigua, intrusivo I
+    S, O = ["A", "B", "C"], ["I"]
+    assert check_affects(["A", "Bx"], S, O) == (["Bx"], False)  # nombre mal escrito + una sola capa
+    assert check_affects(["B"], S, O) == ([], False)  # una sola capa: ningún contacto con sus dos unidades
+    assert check_affects(["A", "C"], S, O) == ([], False)  # no contiguas: tampoco
+    assert check_affects(["B", "C"], S, O) == ([], True)  # dos contiguas: el contacto B|C
+    assert check_affects(["I"], S, O) == ([], True)  # intrusivo solo
+    assert check_affects([], S, O) == ([], True)  # vacía = todas
     print(f"geomodel: OK  acierto litologico {acc:.1%} en {ok.sum()} puntos; veta {vein_hit:.0%}; "
           + ", ".join(f"{u} {v / 1e6:.1f} Mm3" for u, v in vols.items())
           + f"\n  discordancia: {above.sum()} nodos sobre la base erosiva; unidades antiguas ahí: erosión 0, "

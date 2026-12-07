@@ -54,6 +54,51 @@ def _neighbors(tree, q, k, bound, xyz_k, p, search_radii):
     return idx, dist[ok] if search_radii is None else np.linalg.norm(xyz_k[idx] - p, axis=1)
 
 
+def select_neighbors(rel, holes=None, max_total=24, max_per_octant=0, max_per_hole=0):
+    """Búsqueda restringida (Deutsch & Journel, GSLIB: búsqueda por octantes y máximo de muestras por sondaje).
+    rel: (m, 3) posición de cada candidato respecto del target en el sistema rotado de la búsqueda, ordenados del más
+    cercano al más lejano; holes: sondaje de cada candidato. Recorre en ese orden y acepta un candidato si su octante
+    lleva menos de max_per_octant aceptados y su sondaje menos de max_per_hole (0 = sin límite), hasta max_total.
+    Octante = signo de cada coordenada (0 cuenta como positivo). -> posiciones aceptadas, en orden de cercanía."""
+    rel = np.asarray(rel, float).reshape(-1, 3)
+    octs = ((rel[:, 0] >= 0) + 2 * (rel[:, 1] >= 0) + 4 * (rel[:, 2] >= 0)).tolist()
+    hl = holes.tolist() if max_per_hole else None
+    n_oct, n_hole, keep = [0] * 8, {}, []
+    for j, o in enumerate(octs):  # listas de Python: el bucle por candidato es lo caro de la ruta restringida
+        if len(keep) >= max_total:
+            break
+        if max_per_octant and n_oct[o] >= max_per_octant:
+            continue
+        if max_per_hole and n_hole.get(hl[j], 0) >= max_per_hole:
+            continue
+        n_oct[o] += 1
+        if max_per_hole:
+            n_hole[hl[j]] = n_hole.get(hl[j], 0) + 1
+        keep.append(j)
+    return np.array(keep, int)
+
+
+def _finder(xyz_k, targets_k, raw_xyz, raw_t, rotation_matrix, search_radii, k, max_per_octant=0, max_per_hole=0,
+            hole_ids=None):
+    """-> find(i) = (índices, distancias en el espacio del variograma) de los vecinos del target i. Sin restricciones:
+    los k más cercanos dentro de la búsqueda (lo de siempre). Con max_per_octant / max_per_hole: todos los candidatos
+    dentro del elipsoide (o todos los datos sin radios), filtrados por select_neighbors hasta k."""
+    tree, ts, bound = _search(xyz_k, targets_k, raw_xyz, raw_t, rotation_matrix, search_radii)
+    if not (max_per_octant or max_per_hole):
+        return lambda i: _neighbors(tree, ts[i], k, bound, xyz_k, targets_k[i], search_radii)
+    if max_per_hole and hole_ids is None:
+        raise ValueError("max_per_hole requiere hole_ids (sondaje de cada muestra)")
+    holes = None if hole_ids is None else np.asarray(hole_ids)
+    R = np.eye(3) if rotation_matrix is None else np.asarray(rotation_matrix, float)
+    rx, rt = np.asarray(raw_xyz, float) @ R.T, np.asarray(raw_t, float) @ R.T  # octantes en el sistema rotado
+
+    def find(i):
+        idx, dist = _neighbors(tree, ts[i], len(xyz_k), bound, xyz_k, targets_k[i], search_radii)
+        j = select_neighbors(rx[idx] - rt[i], None if holes is None else holes[idx], k, max_per_octant, max_per_hole)
+        return idx[j], dist[j]
+    return find
+
+
 def _cov_model(h, model_type, nugget, sill, range_):
     """Covarianza C(h) = sill - gamma(h), con gamma los modelos de estimation.py
     (spherical, exponential, gaussian, hole_effect); C(0) = sill, C -> 0 lejos.
@@ -82,14 +127,47 @@ def _nested_cov(h, model_type, sill, structures):
     return c
 
 
-def _weights(C, c, simple=False):
+def _drift(P, p):
+    """Deriva lineal del kriging universal: F (m, 4) = [1, x', y', z'] de los vecinos P y f (4,) del target p, con
+    coordenadas centradas en la media de los vecinos y divididas por su mayor desvío (condicionamiento). None si los
+    vecinos no la definen: menos de 5 (4 términos + 1 grado de libertad) o coplanares / colineales (p. ej. un solo
+    sondaje recto, o dos); ese bloque se estima con kriging ordinario.
+    shortcut: «casi coplanar» = menor valor singular de las coordenadas centradas < 5 % del mayor; con vecinos de 2-3
+    sondajes la deriva queda mal definida en la normal y extrapola sin control (demo: leyes de -2,8 a 23 con 1e-6, de
+    0,3 a 2,1 con 5 %). Afinar si hace falta deriva con datos en capas delgadas."""
+    if len(P) < 5:
+        return None
+    c = P.mean(axis=0)
+    s = np.abs(P - c).max()
+    if s == 0:
+        return None
+    Q = (P - c) / s
+    sv = np.linalg.svd(Q, compute_uv=False)
+    if sv[-1] < 0.05 * sv[0]:
+        return None
+    return np.column_stack([np.ones(len(P)), Q]), np.concatenate([[1.0], (p - c) / s])
+
+
+def _weights(C, c, simple=False, drift=None):
     """Pesos del kriging local: C covarianzas entre los m vecinos, c covarianzas vecino-target.
     Ordinario: pesos que suman 1 (multiplicador de Lagrange mu). Simple: C w = c sin restricción, mu = 0.
+    drift = (F, f) de _drift: kriging universal (Chilès & Delfiner), Σ w F_l = f_l por cada función de deriva y
+    mu = Σ mu_l f_l; si el sistema es singular cae al ordinario.
     -> (w, mu); varianza de kriging = C(0) - w·c - mu."""
-    from scipy.linalg import solve
+    from scipy.linalg import LinAlgError, solve
 
     if simple:
         return solve(C, c), 0.0
+    if drift is not None:
+        F, f = drift
+        m, q = len(c), len(f)
+        K = np.zeros((m + q, m + q))
+        K[:m, :m], K[:m, m:], K[m:, :m] = C, F, F.T
+        try:
+            w = solve(K, np.concatenate([c, f]))
+            return w[:m], float(w[m:] @ f)
+        except LinAlgError:
+            pass
     m = len(c)
     K = np.empty((m + 1, m + 1))
     K[:m, :m] = C
@@ -106,7 +184,8 @@ def _weights(C, c, simple=False):
 def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugget=None, sill=None, 
                         aniso=(1.0, 1.0, 1.0), model_type="spherical", 
                         rotation_matrix=None, aniso_ratios=None, min_samples=1, search_radii=None, mean=None,
-                        structures=None):
+                        structures=None, max_per_octant=0, max_per_hole=0, hole_ids=None,
+                        drift=0):
     """Kriging ordinario 3D local (vecindad móvil) con variograma configurable.
     
     Para cada target resuelve el sistema OK con sus k vecinos más cercanos.
@@ -120,7 +199,12 @@ def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugge
     (None = sin límite); con menos de min_samples muestras dentro, el target queda NaN.
     mean: media conocida -> kriging simple (ver simple_kriging_3d); None = ordinario.
     structures: variograma anidado [(meseta parcial, alcance), ...] (Variogram.kriging_kwargs con 2+ estructuras):
-    C = Σ estructuras + pepita en h = 0; range_ no se usa. None = una estructura (range_, nugget, sill)."""
+    C = Σ estructuras + pepita en h = 0; range_ no se usa. None = una estructura (range_, nugget, sill).
+    max_per_octant / max_per_hole (0 = sin límite): búsqueda restringida (select_neighbors) con hole_ids = sondaje de
+    cada muestra; el mínimo min_samples se cuenta después de las restricciones.
+    drift=1: kriging universal con deriva lineal en x, y, z (_drift); un bloque cuyos vecinos no definen la deriva
+    (menos de 5, coplanares o colineales) o con sistema singular se estima con kriging ordinario. Limitación conocida:
+    usa el variograma de la ley tal cual; en rigor debería ser el de los residuos de la deriva."""
     from scipy.spatial.distance import cdist
 
     # Transformar a espacio anisotrópico
@@ -145,16 +229,18 @@ def ordinary_kriging_3d(xyz, values, targets, range_=None, n_neighbors=16, nugge
     def cov(h):
         return _cov_model(h, model_type, nug, S, r) if structures is None else _nested_cov(h, model_type, S, structures)
 
-    tree, ts, bound = _search(xyz, targets, raw_xyz, raw_t, rotation_matrix, search_radii)
     out = np.empty(len(targets))
     k = min(n_neighbors, n)
+    find = _finder(xyz, targets, raw_xyz, raw_t, rotation_matrix, search_radii, k, max_per_octant, max_per_hole,
+                   hole_ids)
     for i, p in enumerate(targets):
-        idx, dist = _neighbors(tree, ts[i], k, bound, xyz, p, search_radii)
+        idx, dist = find(i)
         m = len(idx)
         if m < max(min_samples, 1):
             out[i] = np.nan
             continue
-        w, _ = _weights(cov(cdist(xyz[idx], xyz[idx])), cov(dist), simple)
+        w, _ = _weights(cov(cdist(xyz[idx], xyz[idx])), cov(dist), simple,
+                        _drift(xyz[idx], p) if drift and not simple else None)
         out[i] = float(w @ values[idx]) if not simple else mean + float(w @ (values[idx] - mean))
     return out
 
@@ -166,10 +252,17 @@ def simple_kriging_3d(xyz, values, targets, mean=None, **kw):
     return ordinary_kriging_3d(xyz, values, targets, mean=float(np.mean(values) if mean is None else mean), **kw)
 
 
+def universal_kriging_3d(xyz, values, targets, **kw):
+    """Kriging universal 3D local con deriva lineal en x, y, z (ver drift en ordinary_kriging_3d); misma búsqueda,
+    anisotropía, variograma anidado y restricciones. La varianza: ordinary_kriging_3d_variance(..., drift=1)."""
+    return ordinary_kriging_3d(xyz, values, targets, drift=1, **kw)
+
+
 def ordinary_kriging_3d_variance(xyz, values, targets, range_=None, n_neighbors=16, nugget=None, sill=None, 
                                  aniso=(1.0, 1.0, 1.0), model_type="spherical",
                                  rotation_matrix=None, aniso_ratios=None, min_samples=1, search_radii=None,
-                                 structures=None):
+                                 structures=None, max_per_octant=0, max_per_hole=0, hole_ids=None,
+                                 drift=0):
     """Kriging ordinario 3D con varianza de estimación (varianza de kriging).
     
     Returns: (estimates, variances) - ambos arrays de forma (M,).
@@ -199,18 +292,19 @@ def ordinary_kriging_3d_variance(xyz, values, targets, range_=None, n_neighbors=
     def cov(h):
         return _cov_model(h, model_type, nug, S, r) if structures is None else _nested_cov(h, model_type, S, structures)
 
-    tree, ts, bound = _search(xyz, targets, raw_xyz, raw_t, rotation_matrix, search_radii)
     out = np.empty(len(targets))
     var_out = np.empty(len(targets))
     k = min(n_neighbors, n)
+    find = _finder(xyz, targets, raw_xyz, raw_t, rotation_matrix, search_radii, k, max_per_octant, max_per_hole,
+                   hole_ids)
     for i, p in enumerate(targets):
-        idx, dist = _neighbors(tree, ts[i], k, bound, xyz, p, search_radii)
+        idx, dist = find(i)
         m = len(idx)
         if m < max(min_samples, 1):  # sin muestras suficientes en el elipsoide: sin estimar
             out[i] = var_out[i] = np.nan
             continue
         c = cov(dist)
-        w, mu = _weights(cov(cdist(xyz[idx], xyz[idx])), c)
+        w, mu = _weights(cov(cdist(xyz[idx], xyz[idx])), c, drift=_drift(xyz[idx], p) if drift else None)
         out[i] = float(w @ values[idx])
         # varianza de kriging sigma2_K = C(0) - w·c - mu (mu: multiplicador de Lagrange); >= 0 por redondeo
         var_out[i] = max(S - float(w @ c) - mu, 0.0)
@@ -312,7 +406,91 @@ def demo():
     assert np.allclose(ordinary_kriging_3d(p5, z5, tx, nugget=nug, sill=S, range_=1.0, structures=[(S - nug, 120.0)]),
                        ordinary_kriging_3d(p5, z5, tx, nugget=nug, sill=S, range_=120.0), atol=1e-12)
 
-    print("kriging: OK (IDW constante + lineal + kriging ordinario 3D local + covarianzas + kriging simple)")
+    # búsqueda por octantes y máximo por sondaje (2026-12-07): vecindario exacto y estimado = solve de numpy
+    S, a = 1.0, 100.0
+    Cs = lambda h: np.where(h < a, S * (1 - 1.5 * h / a + 0.5 * (h / a) ** 3), 0.0)  # noqa: E731
+
+    def ok_solve(P, z, t):  # kriging ordinario a mano (esférico sin pepita) con todos los datos P
+        K = np.ones((len(P) + 1, len(P) + 1))
+        K[:-1, :-1], K[-1, -1] = Cs(np.linalg.norm(P[:, None] - P[None], axis=-1)), 0.0
+        w = np.linalg.solve(K, np.append(Cs(np.linalg.norm(P - t, axis=1)), 1.0))
+        return w[:-1] @ z
+    kw = dict(sill=S, nugget=0.0, range_=a, n_neighbors=24)
+    t0 = np.zeros((1, 3))
+    # (b) 20 datos amontonados en el octante +++ y 1 en cada uno de los otros 7 (más lejos)
+    sg = np.array([[sx, sy, sz] for sx in (1, -1) for sy in (1, -1) for sz in (1, -1)])[1:]
+    po = np.vstack([rng.uniform(1, 5, (20, 3)), sg * [10.0, 12.0, 14.0]])
+    zo = rng.normal(1, 0.5, len(po))
+    order = np.argsort(np.linalg.norm(po, axis=1))
+    exp_o = sorted([int(np.argmin(np.linalg.norm(po[:20], axis=1)))] + list(range(20, 27)))
+    assert sorted(order[select_neighbors(po[order], max_total=24, max_per_octant=1)]) == exp_o
+    assert sorted(order[select_neighbors(po[order], max_total=24)]) == list(range(24))  # sin límite: los 24 más cercanos
+    assert np.isclose(ordinary_kriging_3d(po, zo, t0, max_per_octant=1, **kw)[0], ok_solve(po[exp_o], zo[exp_o], t0[0]),
+                      atol=1e-10)
+    # octantes en el sistema rotado de la búsqueda: los mismos datos girados con R dan el mismo vecindario
+    th = np.radians(30)
+    Rz = np.array([[np.cos(th), -np.sin(th), 0], [np.sin(th), np.cos(th), 0], [0, 0, 1.0]])
+    assert np.isclose(ordinary_kriging_3d(po @ Rz, zo, t0, max_per_octant=1, rotation_matrix=Rz, **kw)[0],
+                      ok_solve(po[exp_o], zo[exp_o], t0[0]), atol=1e-10)
+    # (c) sondaje A: 10 muestras muy cerca; B: 3 más lejos. Por sondaje 2 -> las 2 más cercanas de cada uno
+    ph = np.vstack([np.column_stack([np.full(10, 2.0), np.zeros(10), np.arange(1.0, 11)]),
+                    np.column_stack([np.full(3, -20.0), np.zeros(3), np.arange(1.0, 4)])])
+    hz, hh = rng.normal(1, 0.5, 13), np.array(["A"] * 10 + ["B"] * 3)
+    order = np.argsort(np.linalg.norm(ph, axis=1))
+    assert sorted(order[select_neighbors(ph[order], hh[order], 24, max_per_hole=2)]) == [0, 1, 10, 11]
+    assert np.isclose(ordinary_kriging_3d(ph, hz, t0, max_per_hole=2, hole_ids=hh, **kw)[0],
+                      ok_solve(ph[[0, 1, 10, 11]], hz[[0, 1, 10, 11]], t0[0]), atol=1e-10)
+    e2, v2 = ordinary_kriging_3d_variance(ph, hz, t0, max_per_hole=2, hole_ids=hh, **kw)
+    assert np.isclose(e2[0], ok_solve(ph[[0, 1, 10, 11]], hz[[0, 1, 10, 11]], t0[0]), atol=1e-10) and v2[0] > 0
+    # (d) octante 1 + por sondaje 2 + mínimo 3: A y B caen en un octante cada uno -> 2 muestras < 3 -> NaN
+    both = ordinary_kriging_3d(ph, hz, t0, max_per_octant=1, max_per_hole=2, hole_ids=hh, min_samples=3, **kw)
+    assert np.isnan(both[0]) and np.isfinite(ordinary_kriging_3d(ph, hz, t0, max_per_hole=2, hole_ids=hh,
+                                                                    min_samples=3, **kw)[0])
+    assert np.isnan(ordinary_kriging_3d_variance(ph, hz, t0, max_per_octant=1, min_samples=3, **kw)[1][0])
+    # límites holgados (≥ máximo) = la búsqueda de siempre; sin hole_ids el límite por sondaje es un error
+    assert np.allclose(ordinary_kriging_3d(dense, dv, tg, max_per_octant=24, **kw), ordinary_kriging_3d(dense, dv, tg, **kw),
+                       atol=1e-12)
+    try:
+        ordinary_kriging_3d(ph, hz, t0, max_per_hole=2, **kw)
+        raise AssertionError("max_per_hole sin hole_ids")
+    except ValueError:
+        pass
+
+    # kriging universal (deriva lineal). (a) datos exactamente lineales: reproduce el valor fuera del casco de los datos
+    lin = lambda P: 1.5 + 2 * P[:, 0] - 3 * P[:, 1] + 0.5 * P[:, 2]  # noqa: E731
+    out_t = np.array([[80.0, 80, 80], [-30.0, 20, 10], [25.0, 25, 120], [150.0, -40, 60]])
+    kw = dict(range_=30.0, nugget=0.0, sill=1.0, n_neighbors=24)
+    uk, okl = universal_kriging_3d(pts3, lin(pts3), out_t, **kw), ordinary_kriging_3d(pts3, lin(pts3), out_t, **kw)
+    assert np.abs(uk - lin(out_t)).max() < 1e-6 and np.abs(okl - lin(out_t)).min() > 1.0, (uk - lin(out_t), okl)
+    # (b) 7 datos: estimado y varianza = solve directo del sistema universal [[C, F], [Fᵀ, 0]] con F = [1, x, y, z]
+    p7 = rng.uniform(0, 40, (7, 3))
+    z7 = rng.normal(2, 1, 7)
+    t7 = np.array([[20.0, 20, 20], [55.0, 10, 30]])
+    C7 = Cs(np.linalg.norm(p7[:, None] - p7[None], axis=-1))
+    K = np.zeros((11, 11))
+    K[:7, :7], K[:7, 7:] = C7, np.column_stack([np.ones(7), p7])
+    K[7:, :7] = K[:7, 7:].T
+    ref_e, ref_v = [], []
+    for t in t7:
+        c, f = Cs(np.linalg.norm(p7 - t, axis=1)), np.append(1.0, t)
+        sol = np.linalg.solve(K, np.append(c, f))
+        ref_e.append(sol[:7] @ z7)
+        ref_v.append(S - sol[:7] @ c - sol[7:] @ f)
+    kw = dict(sill=S, nugget=0.0, range_=a, n_neighbors=24)
+    ue, uv = ordinary_kriging_3d_variance(p7, z7, t7, drift=1, **kw)
+    assert np.allclose(universal_kriging_3d(p7, z7, t7, **kw), ref_e, atol=1e-10) and np.allclose(ue, ref_e, atol=1e-10)
+    assert np.allclose(uv, ref_v, atol=1e-10) and not np.allclose(ue, ordinary_kriging_3d(p7, z7, t7, **kw)), (uv, ref_v)
+    # (c) un solo sondaje vertical (colineal) o menos de 5 vecinos: no define la deriva -> igual al ordinario
+    pv1 = np.column_stack([np.full(10, 10.0), np.full(10, 10.0), np.arange(0.0, 100, 10)])
+    zv1, tv1 = rng.normal(1, 0.3, 10), np.array([[30.0, 10, 45], [10.0, 60, 5]])
+    assert np.array_equal(universal_kriging_3d(pv1, zv1, tv1, **kw), ordinary_kriging_3d(pv1, zv1, tv1, **kw))
+    assert np.array_equal(ordinary_kriging_3d_variance(pv1, zv1, tv1, drift=1, **kw)[1],
+                          ordinary_kriging_3d_variance(pv1, zv1, tv1, **kw)[1])
+    assert np.array_equal(universal_kriging_3d(p7, z7, t7, **{**kw, "n_neighbors": 4}),
+                          ordinary_kriging_3d(p7, z7, t7, **{**kw, "n_neighbors": 4}))
+
+    print("kriging: OK (IDW constante + lineal + kriging ordinario 3D local + covarianzas + kriging simple + octantes/sondaje + "
+          f"universal: extrapolación lineal error {np.abs(uk - lin(out_t)).max():.1e}, ordinario {np.abs(okl - lin(out_t)).max():.1f})")
 
 
 if __name__ == "__main__":

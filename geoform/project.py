@@ -72,6 +72,7 @@ class Project:
         self.pit = self.xval = self.sims = None
         self.comp = self.all_comp = None
         self.grade_shells = {}  # {corte: (campo por bloque, volumen m³, malla)} envolventes de indicador
+        self.grade_shell_stats = {}  # {corte: grade_shell.shell_stats} tonelaje y ley dentro de cada envolvente
         self.log = print
 
     # -- E/S ------------------------------------------------------------------------
@@ -129,13 +130,13 @@ class Project:
                 self.strat.insert(next((i for i, s in enumerate(self.strat)
                                         if s in units and units.index(s) > units.index(u)), len(self.strat)), u)
         self.units = self.strat + list(intr) + [v for v in veins if v in units]
+        from .geomodel import check_affects
+
         for f in self.cfg["faults"]:  # «Afecta a» mal escrito o de una sola capa: la falla no desplazaría nada, sin aviso
-            aff = f.get("affects") or []
-            bad = [u for u in aff if u not in self.units]
+            bad, moves = check_affects(f.get("affects") or [], self.strat, self.units[len(self.strat):])
             if bad:
                 self.log(f"Falla {f['name']}: «Afecta a» nombra unidades que no existen ({', '.join(bad)})")
-            if aff and not any(u in aff for u in self.units[len(self.strat):]) and not any(
-                    x in aff and y in aff for x, y in zip(self.strat, self.strat[1:])):
+            if not moves:
                 self.log(f"Falla {f['name']}: no desplaza nada (un contacto se desplaza si sus dos unidades están en «Afecta a»)")
         self.assays = load_assays(self.file("assays"), self.cfg["element"], mp.get("assays"), self.collars,
                                   self.problems) if self.file("assays") else None
@@ -164,6 +165,7 @@ class Project:
                               interpolant=self.cfg["interpolant"], interpolant_range=self.cfg["interpolant_range"]).build()
         self.blocks = self.vario = self.comp = self.all_comp = self.pit = self.xval = self.sims = None
         self.grade_shells = {}
+        self.grade_shell_stats = {}
         if estimate and self.assays:
             self.estimate()
         return self
@@ -183,12 +185,16 @@ class Project:
             vals = np.minimum(vals, self.cfg["topcut"])
             self.log(f"Top-cut {self.cfg['topcut']}: {n} compósitos recortados")
         self.comp = (xyz, vals)
+        self.comp_hids = hids  # sondaje de cada compósito de self.comp (búsqueda con máximo por sondaje)
         self.all_comp = domain_composites(self.collars, self.surveys, self.intervals, self.assays,
                                           None, self.cfg["composite"])[:2]
         vc = self.cfg["variogram"]
+        # claves opcionales (falta = 1 estructura): "structures" 1 | 2 y, en manual, "sill2"/"range2" de la 2.ª
+        ns = int(vc.get("structures", 1))
+        man = (vc["nugget"], vc["sill"], vc["range"]) + ((vc.get("sill2"), vc.get("range2")) if ns > 1 else ())
         self.vario = Variogram(xyz, vals, model=vc["model"], bearing=vc["bearing"], plunge=vc["plunge"], dip=vc["dip"],
-                               aniso_ratios=(1.0, *vc["ratios"]),
-                               manual=(vc["nugget"], vc["sill"], vc["range"]) if vc["mode"] == "manual" else None)
+                               aniso_ratios=(1.0, *vc["ratios"]), n_structures=ns,
+                               manual=man if vc["mode"] == "manual" else None)
         self.log(f"Variograma ({len(vals)} compósitos en {dom or 'todo'}): {self.vario}")
         if dom:
             from .estimation import cross_validate, soft_boundary_composites
@@ -211,7 +217,7 @@ class Project:
             # validación cruzada solo con compósitos del dominio: valida el variograma, que se ajusta con ellos
             # misma búsqueda y método que los bloques; kriging simple con la media de los bloques (la de ev)
             self.xval = cross_validate(xyz, vals, self.vario, search=self.cfg["search"], method=self.cfg["method"],
-                                       mean=float(np.mean(ev)))
+                                       mean=float(np.mean(ev)), hole_ids=hids)
             self.log("Validación cruzada: " + ", ".join(f"{k} {v:.3f}" for k, v in self.xval[2].items()))
             if len(self.xval[0]) == 0:  # la búsqueda no estimó ningún compósito: sin gráfico de validación
                 self.xval = None
@@ -256,7 +262,8 @@ class Project:
         cuts = sorted(set(self.cfg["indicator_cutoffs"]))  # la corrección de orden pide cortes crecientes
         raw = np.full((b.n_cells, len(cuts)), np.nan)
         for j, c in enumerate(cuts):
-            raw[m, j] = indicator_kriging(self.comp[0], self.comp_raw, centers, c, self.vario, self.cfg["search"])
+            raw[m, j] = indicator_kriging(self.comp[0], self.comp_raw, centers, c, self.vario, self.cfg["search"],
+                                          self.comp_hids)
         fixed = order_relations(raw)
         if len(cuts) > 1:
             d = np.abs(fixed - raw)
@@ -281,6 +288,19 @@ class Project:
             self.grade_shells[k] = indicator_shell(*self.all_comp, k, self.blocks, under, A=self.model.A)
             self.log(f"Envolvente de ley {self.cfg['element']} ≥ {k:g} (RBF de indicador): "
                      f"{self.grade_shells[k][1]:,.0f} m³")
+        # tonelaje y ley dentro de cada envolvente: densidad de la unidad de cada bloque (label_at en el centro;
+        # fuera del modelo, la de por defecto) y ley de los bloques estimados (dominio)
+        self.grade_shell_stats = {}
+        if self.grade_shells:
+            from .grade_shell import shell_stats
+
+            d = np.array([self.density(u) for u in self.units] + [self.density(None)])
+            dens = d[self.model.label_at(c)]  # label -1 -> último = densidad por defecto
+            bv = float(np.prod(self.blocks.spacing))
+            for k, (f, _v, _m) in self.grade_shells.items():
+                s = self.grade_shell_stats[k] = shell_stats(f, bv, dens, self.blocks.cell_data["grade"], self.cfg["unit"])
+                self.log(f"  {s['t']:,.0f} t; ley media {s['ley']:.3f} {self.cfg['unit']} en el {s['frac_ley']:.0%} "
+                         f"con ley estimada; metal {s['metal']:,.0f} t")
 
     def indicator_probs(self):
         """[(corte, P(ley ≥ corte) por bloque)] de los cortes de indicador ya estimados en el modelo de bloques."""
@@ -385,8 +405,12 @@ class Project:
             lines += [f"{c:>12.2f}{np.nanmean(p):>10.2f}{(p >= 0.5).sum() * bt:>18,.0f}" for c, p in ind]
         if self.grade_shells:
             lines += ["", "ENVOLVENTES DE LEY  RBF de indicador, isosuperficie 0,5 (compósitos de todo el modelo)",
-                      f"{'Corte ' + el + un:>12}{'Volumen (m3)':>16}"]
-            lines += [f"{c:>12.2f}{v:>16,.0f}" for c, (_f, v, _m) in self.grade_shells.items()]
+                      f"{'Corte ' + el + un:>12}{'Volumen (m3)':>16}{'Toneladas':>16}{'Ley media':>12}{'Metal (t)':>14}"
+                      f"{'% con ley':>11}"]
+            st = getattr(self, "grade_shell_stats", {})
+            lines += [f"{c:>12.2f}{v:>16,.0f}" + ("" if c not in st else
+                      f"{st[c]['t']:>16,.0f}{st[c]['ley']:>12.3f}{st[c]['metal']:>14,.0f}{st[c]['frac_ley']:>11.1%}")
+                      for c, (_f, v, _m) in self.grade_shells.items()]
         if self.pit is not None:
             s = self.pit[1]
             lines += ["", "PIT ÓPTIMO (clausura máxima / Lerchs-Grossmann)",
@@ -670,12 +694,136 @@ def demo():
             json.dump({k: v for k, v in q.cfg.items() if k != "grade_shells"}, fh)
         assert Project.open(fh.name).cfg["grade_shells"] == []
     print(f"envolventes de ley: ≥ 0,5 {v05:,.0f} m³ · ≥ 1 {v1:,.0f} m³")
+    # envolventes: tonelaje, ley media y metal (2026-12-07). Corte más alto -> envolvente interior: menos t, más ley.
+    # Ley media ≥ corte: la envolvente encierra donde la mayoría de los compósitos supera el corte y la ley es
+    # asimétrica positiva (media ≥ mediana), así que su media debe superarlo; holgura de 10 % por el suavizado del
+    # kriging en el borde. Metal con la convención de grade_tonnage: t con ley × ley × metal_factor("%") = / 100.
+    st = p.grade_shell_stats
+    s05, s1 = st[0.5], st[1.0]
+    assert list(st) == [0.5, 1.0] and (s05["volumen"], s1["volumen"]) == (v05, v1), st
+    assert 0 < s1["t"] <= s05["t"] and s1["ley"] >= s05["ley"], (s05, s1)
+    assert all(st[c]["ley"] >= 0.9 * c and 0 < st[c]["frac_ley"] <= 1 for c in st), st
+    assert all(np.isclose(s["metal"], s["t_ley"] * s["ley"] / 100, rtol=1e-12) for s in st.values()), st
+    dz = p.model.label_at(np.asarray(p.blocks.cell_centers().points))  # t = Σ volumen × densidad de la unidad, a mano
+    ins = np.nan_to_num(f1, nan=0) >= 0.5
+    bvol = float(np.prod(p.cfg["block"]))
+    assert np.isclose(s1["t"], sum(bvol * p.density(p.units[k] if k >= 0 else None) for k in dz[ins]), rtol=1e-12)
+    rep_env = p.report().split("ENVOLVENTES DE LEY")[1].splitlines()
+    assert rep_env[2].startswith(f"{0.5:>12.2f}{v05:>16,.0f}") and f"{s05['t']:>16,.0f}" in rep_env[2], rep_env
+    # exportación: una malla por envolvente en cada formato de malla, en cota (z = −profundidad del motor);
+    # sin cortes, la misma lista de archivos que antes
+    import pyvista as pv
+
+    from .export import export_all
+
+    with tempfile.TemporaryDirectory() as tmp:
+        con = export_all(p, os.path.join(tmp, "con"))
+        saved = p.grade_shells, p.grade_shell_stats
+        p.cfg["grade_shells"] = []
+        p.envelopes()
+        assert p.grade_shells == {} == p.grade_shell_stats and p.report() == rep  # sin cortes, reporte de antes
+        sin = export_all(p, os.path.join(tmp, "sin"))
+        p.cfg["grade_shells"] = [0.5, 1.0]
+        p.grade_shells, p.grade_shell_stats = saved
+        names = lambda fs: [os.path.basename(x) for x in fs]  # noqa: E731
+        new = [f"envolvente_indicador_Cu_{c}.{e}" for c in ("0.5", "1") for e in ("dxf", "obj", "stl", "ply", "ts", "vtk")]
+        assert not any("envolvente" in x for x in names(sin)) and sorted(names(con)) == sorted(names(sin) + new), names(con)
+        assert all(os.path.getsize(os.path.join(tmp, "con", x)) > 0 for x in new)
+        for c, mesh in ((0.5, m05), (1.0, m1)):
+            q = pv.read(os.path.join(tmp, "con", f"envolvente_indicador_Cu_{c:g}.ply"))
+            a, b = np.asarray(q.points, float), np.asarray(mesh.points, float) * [1, 1, -1]
+            assert q.n_points == mesh.n_points and np.allclose(a[np.lexsort(a.T)], b[np.lexsort(b.T)], atol=1e-3)
+            zb = p.blocks.bounds  # profundidades del motor -> la malla queda entre las cotas de la grilla (± medio bloque)
+            assert -zb[5] - bvol ** (1 / 3) <= a[:, 2].min() < a[:, 2].max() <= -zb[4] + bvol ** (1 / 3), (a[:, 2].min(), zb)
+            assert a[:, 2].max() > 0, a[:, 2].max()  # cotas positivas (el motor tiene z = profundidad, > 0 bajo cota 0)
+    print("envolventes de ley: " + " · ".join(f"≥ {c:g} {s['t'] / 1e6:,.1f} Mt a {s['ley']:.3f} % "
+                                               f"({s['frac_ley']:.0%} con ley), metal {s['metal']:,.0f} t" for c, s in st.items()))
+    # búsqueda por octantes y máximo por sondaje (2026-12-07), en una copia: `p` y `p.cfg` quedan como estaban
+    import copy
+    import time
+
+    gd = p.blocks.cell_data["grade"]
+    q = copy.copy(p)
+    q.cfg = {**p.cfg, "search": {**p.cfg["search"], "octant": 2, "per_hole": 3}, "simulations": 0, "grade_shells": []}
+    q.log = lambda *_: None
+    t0 = time.perf_counter()
+    q.estimate()
+    t_oct = time.perf_counter() - t0
+    go = q.blocks.cell_data["grade"]
+    ok = np.isfinite(gd)
+    assert np.isfinite(go).sum() > 0.99 * ok.sum() and not np.allclose(go[ok], gd[ok]), np.isfinite(go).sum()
+    assert q.xval is not None and q.xval[2]["RMSE"] != p.xval[2]["RMSE"]
+    assert np.array_equal(p.blocks.cell_data["grade"], gd, equal_nan=True)
+    assert p.cfg["search"] == DEFAULTS["search"] and "octant" not in DEFAULTS["search"]
+    with tempfile.TemporaryDirectory() as tmp:  # guardar/abrir conserva las claves; sin ellas, la búsqueda de siempre
+        assert Project.open(q.save(os.path.join(tmp, "octantes.geoform"))).cfg["search"] == q.cfg["search"]
+    print(f"búsqueda octantes 2 + por sondaje 3: {int(np.isfinite(go).sum())} bloques estimados (por defecto "
+          f"{int(ok.sum())}), ley media {np.nanmean(go):.4f} (por defecto {np.nanmean(gd):.4f}), xval RMSE "
+          f"{q.xval[2]['RMSE']:.4f}, estimación {t_oct:.1f} s")
+    # kriging universal (deriva lineal, 2026-12-07), también en una copia: leyes cerca del ordinario y xval calculada
+    q = copy.copy(p)
+    q.cfg = {**p.cfg, "method": "universal_kriging", "simulations": 0, "grade_shells": []}
+    q.log = lambda *_: None
+    t0 = time.perf_counter()
+    q.estimate()
+    t_uk = time.perf_counter() - t0
+    gu = q.blocks.cell_data["grade"]
+    r_uk = np.corrcoef(gu[ok], gd[ok])[0, 1]
+    assert np.array_equal(np.isfinite(gu), ok) and not np.allclose(gu[ok], gd[ok]), np.nanmean(gu)
+    assert abs(np.nanmean(gu) - np.nanmean(gd)) < 0.03 * np.nanmean(gd) and r_uk > 0.9, (np.nanmean(gu), r_uk)
+    assert q.xval is not None and np.isfinite(q.xval[2]["RMSE"]) and q.xval[2]["RMSE"] != p.xval[2]["RMSE"]
+    assert np.array_equal(p.blocks.cell_data["grade"], gd, equal_nan=True) and p.cfg["method"] == "kriging"
+    print(f"kriging universal: ley media {np.nanmean(gu):.4f} (ordinario {np.nanmean(gd):.4f}), correlación "
+          f"{r_uk:.4f}, xval RMSE {q.xval[2]['RMSE']:.4f} (ordinario {p.xval[2]['RMSE']:.4f}), "
+          f"{int((gu[ok] == gd[ok]).sum())} bloques con ordinario (vecinos sin deriva definida), estimación {t_uk:.1f} s")
+    # variograma de dos estructuras (cfg["variogram"]["structures"]); deja p y p.cfg como estaban
+    saved, path0 = dict(p.cfg), p.path
+    st0 = (p.blocks, p.xval, p.vario, p.pit, p.sims, p.grade_shells)
+    b0, cls0 = p.blocks.cell_data["grade"], p.blocks.cell_data["class"]
+    p.cfg.update(grade_shells=[], simulations=0)  # más rápido; no cambian leyes, clases ni xval
+    msgs = []
+    p.log = msgs.append
+    # (a) "structures": 1 explícito = sin la clave (bit a bit: variograma, leyes, clases y xval)
+    p.cfg["variogram"] = {**DEFAULTS["variogram"], "structures": 1}
+    p.estimate()
+    assert (p.vario.nugget, p.vario.sill, p.vario.range_major) == (st0[2].nugget, st0[2].sill, st0[2].range_major)
+    assert np.array_equal(p.blocks.cell_data["grade"], b0, equal_nan=True) and np.array_equal(p.blocks.cell_data["class"], cls0)
+    assert p.xval[2] == st0[1][2], (p.xval[2], st0[1][2])
+    # (b) automático con 2: dos estructuras ajustadas que llegan al kriging y que el log y el reporte listan. El demo
+    # tiene una sola escala: el ajuste da dos esféricos de ~130 m cuya suma = el de una estructura (misma meseta, leyes
+    # casi iguales); que el kriging cambie con dos escalas reales se prueba en estimation.demo
+    p.cfg["variogram"] = {**DEFAULTS["variogram"], "structures": 2}
+    msgs.clear()
+    p.estimate()
+    v2s = p.vario.structures
+    assert len(v2s) == 2 and "structures" in p.vario.kriging_kwargs(), v2s
+    assert np.isclose(p.vario.sill, st0[2].sill, rtol=1e-3) and np.allclose([r for *_, r in v2s], 130.08, rtol=1e-3), v2s
+    assert np.allclose(p.blocks.cell_data["grade"], b0, equal_nan=True, rtol=1e-3), np.nanmean(p.blocks.cell_data["grade"])
+    tags = [f"sill={s:.4f}, range={r:.0f}" for _n, s, r in v2s]
+    assert all(t in "\n".join(msgs) and t in p.report() for t in tags), (tags, msgs[:2])
+    # (c) manual con 2 fijadas: estructuras exactas y nugget + Σ mesetas parciales = meseta
+    man2 = {**DEFAULTS["variogram"], "mode": "manual", "nugget": 0.03, "sill": 0.17, "range": 40.0,
+            "structures": 2, "sill2": 0.08, "range2": 160.0}
+    p.cfg["variogram"] = man2
+    p.estimate()
+    assert p.vario.structures == [(0.03, 0.17 - 0.03 - 0.08, 40.0), (0.0, 0.08, 160.0)], p.vario.structures
+    assert np.isclose(p.vario.nugget + sum(s for _n, s, _r in p.vario.structures), 0.17) and p.vario.sill == 0.17
+    assert p.vario.range_major == 160.0 and p.vario.range_h == 160.0  # clasificación: alcance de la más larga
+    assert "range=40" in p.report() and "range=160" in p.report()
+    # (d) guardar/abrir conserva las claves; un .geoform sin ellas = una estructura
+    with tempfile.TemporaryDirectory() as tmp:
+        q = Project.open(p.save(os.path.join(tmp, "anidado.geoform")))
+        assert q.cfg["variogram"] == man2, q.cfg["variogram"]
+    p.cfg, p.path = saved, path0
+    p.blocks, p.xval, p.vario, p.pit, p.sims, p.grade_shells = st0
+    p.log = lambda *_: None
+    print(f"variograma anidado (auto, demo): {', '.join(tags)}")
     # validación cruzada y clasificación con cfg["search"] y cfg["method"]: por defecto, los números de antes
     # (2026-12-05: sesgo, R, RMSE; Medido / Indicado / Inferido en t)
     from .estimation import classify, cross_validate
     assert list(p.xval[2]) == ["sesgo", "R", "RMSE"] and np.allclose(
         list(p.xval[2].values()), [0.006802932010766408, 0.7167581128682813, 0.2676751704918641], rtol=1e-9), p.xval[2]
-    assert [t for _c, t, _g, _m in p.classification()] == [4260600.0, 34981200.0, 1606500.0], p.classification()
+    assert [t for _c, t, _g, _m in p.classification()] == [4522500.0, 34981200.0, 1344600.0], p.classification()  # 2026-12-07: con la búsqueda (24 vecinos)
     # búsqueda cambiada + kriging simple: la xval y la clase de los bloques usan esa búsqueda y ese método
     sr = {"min": 4, "max": 20, "radii": [150.0, 90.0, 45.0]}
     p.cfg["search"], p.cfg["method"], p.cfg["simulations"] = sr, "simple_kriging", 0

@@ -12,6 +12,7 @@ from pyvistaqt import QtInteractor
 
 from . import scene, theme
 from .estimation import parse_cutoffs
+from .geomodel import check_affects
 from .project import Project
 from .scene import DEFAULT_ON
 
@@ -639,6 +640,12 @@ class MainWindow(QtWidgets.QMainWindow):
                          ("Punto", ", ".join(f"{c:.0f}" for c in f["point"]))]
                         + [(f"Salto {k}", "no lo desplaza" if v is None else f"{v[0]:.1f} m (RIQ {v[1]:.1f} m, {v[2]} col.)")
                            for k, v in fault_throw(p.model, int(key[6:])).items()])
+        elif key.startswith("gshell:"):  # envolvente de indicador: volumen, tonelaje y ley dentro
+            s = next((v for c, v in getattr(p, "grade_shell_stats", {}).items() if f"{c:g}" == key[7:]), None)
+            if s:
+                info = rows([("Volumen", f"{s['volumen'] / 1e6:,.2f} Mm³"), ("Tonelaje", f"{s['t'] / 1e6:,.1f} Mt"),
+                             ("Ley media", f"{s['ley']:.3f} {p.cfg['unit']} ({s['frac_ley']:.0%} del volumen con ley)"),
+                             ("Metal", f"{s['metal']:,.0f} t")])
         self.prop_info.setText(info)
 
     def _tree_menu(self, pos):
@@ -649,7 +656,7 @@ class MainWindow(QtWidgets.QMainWindow):
         menu = QtWidgets.QMenu(self)
         menu.addAction("Ver solo esto", lambda: self._solo(key))
         menu.addAction("Propiedades", lambda: self._show_props(key))
-        if key.startswith(("solid:", "fault:", "topo", "surface:", "volume:")):
+        if key.startswith(("solid:", "fault:", "topo", "surface:", "volume:", "gshell:")):
             menu.addAction("Exportar malla...", lambda: self._export_mesh(key))
         if key.startswith("volume:"):
             menu.addAction("Eliminar volumen", lambda: self._delete_volume(key[7:]))
@@ -774,7 +781,7 @@ class MainWindow(QtWidgets.QMainWindow):
                            label=f"{lab} · experimental")
                 hmax = max(hmax, h.max())
             hh = np.linspace(0, max(hmax, r3[0]) * 1.1, 300)
-            ax.plot(hh, (v.nugget + (v.sill - v.nugget) * v._single_model(hh, r3[k])) * (hh > 0), color=col, zorder=2,
+            ax.plot(hh, v.sill - v.cov(hh / v.aniso_ratios[k]), color=col, zorder=2,  # suma de estructuras (γ(0) = 0)
                     label=f"{lab} · modelo ({r3[k]:.0f} m)")
             ax.axvline(r3[k], color=col, lw=1, ls=(0, (2, 4)), alpha=0.6)
         h, g, n = v.omni  # en el espacio del variograma: distancias equivalentes sobre el eje mayor
@@ -814,7 +821,14 @@ class MainWindow(QtWidgets.QMainWindow):
         model.setCurrentIndex(model.findData(vc["model"]))
         nug = spin(v.nugget, 0, 1e6, 4, 0.01)
         sill = spin(v.sill, 1e-6, 1e6, 4, 0.01)
-        rng = spin(v.range_major, 1, 1e5, 0, 5, " m")
+        rng = spin(v.structures[0][2], 1, 1e5, 0, 5, " m")  # alcance de la 1.ª estructura
+        # variograma anidado: 2.ª estructura con la misma orientación y razones (meseta parcial y alcance propios)
+        nst = QtWidgets.QSpinBox(minimum=1, maximum=2, value=int(vc.get("structures", 1)), objectName="VarioStructures")
+        st2 = v.structures[1] if len(v.structures) > 1 else (0.0, (v.sill - v.nugget) / 2, 2 * v.structures[0][2])
+        sill2 = spin(st2[1], 0, 1e6, 4, 0.01)
+        rng2 = spin(st2[2], 1, 1e5, 0, 5, " m")
+        nst.setToolTip("1 = una estructura; 2 = anidado (suma de dos estructuras con la misma orientación y razones)")
+        sill2.setToolTip("Meseta parcial de la 2.ª estructura; la 1.ª toma meseta − nugget − esta")
         semi = spin(vc["ratios"][0], 0.01, 1, 2, 0.05)
         minor = spin(vc["ratios"][1], 0.01, 1, 2, 0.05)
         bearing = spin(vc["bearing"], 0, 360, 1, 5, "°")
@@ -823,15 +837,24 @@ class MainWindow(QtWidgets.QMainWindow):
         manual_only = (nug, sill, rng)
         for s in manual_only:
             s.setToolTip("En modo automático muestra el valor ajustado; elige «Manual» para fijarlo")
-        mode.currentIndexChanged.connect(lambda _: [s.setEnabled(mode.currentData() == "manual") for s in manual_only])
-        mode.currentIndexChanged.emit(mode.currentIndex())
+
+        def enable(_=None):
+            for s in manual_only:
+                s.setEnabled(mode.currentData() == "manual")
+            for s in (sill2, rng2):
+                s.setEnabled(mode.currentData() == "manual" and nst.value() == 2)
+
+        mode.currentIndexChanged.connect(enable)
+        nst.valueChanged.connect(enable)
+        enable()
         semi.setToolTip("Alcance semi-mayor / mayor (1 = isótropo)")
         minor.setToolTip("Alcance menor / mayor (1 = isótropo)")
         bearing.setToolTip("Azimut del eje mayor desde el norte")
         plunge.setToolTip("Inmersión del eje mayor (positiva hacia abajo)")
         dip.setToolTip("Giro del eje semi-mayor alrededor del mayor")
-        for lab, wid in [("Modo", mode), ("Modelo", model), ("Nugget", nug), ("Meseta (sill)", sill),
-                         ("Alcance mayor", rng), ("Semi-mayor / mayor", semi), ("Menor / mayor", minor),
+        for lab, wid in [("Modo", mode), ("Modelo", model), ("Estructuras", nst), ("Nugget", nug), ("Meseta (sill)", sill),
+                         ("Alcance mayor", rng), ("Meseta parcial 2.ª", sill2), ("Alcance 2.ª", rng2),
+                         ("Semi-mayor / mayor", semi), ("Menor / mayor", minor),
                          ("Azimut eje mayor", bearing), ("Inmersión", plunge), ("Giro (dip)", dip)]:
             f.addRow(lab, wid)
         f.addRow(QtWidgets.QLabel("BÚSQUEDA · ORIENTADA COMO EL VARIOGRAMA", objectName="SectionTitle",
@@ -846,10 +869,21 @@ class MainWindow(QtWidgets.QMainWindow):
                          ("Radio semi-mayor", radii[1]), ("Radio menor", radii[2])]:
             f.addRow(lab, wid)
         smin.setToolTip("Un bloque con menos muestras dentro del elipsoide queda sin estimar")
+        soct = QtWidgets.QSpinBox(minimum=0, maximum=200, value=sc.get("octant", 0), specialValueText="sin límite")
+        shole = QtWidgets.QSpinBox(minimum=0, maximum=200, value=sc.get("per_hole", 0), specialValueText="sin límite")
+        soct.setToolTip("Máximo de muestras por octante del elipsoide (0 = sin límite)")
+        shole.setToolTip("Máximo de muestras de un mismo sondaje (0 = sin límite)")
+        f.addRow("Máx. por octante", soct)
+        f.addRow("Máx. por sondaje", shole)
 
         def apply():
             if mode.currentData() == "manual" and nug.value() >= sill.value():
                 QtWidgets.QMessageBox.warning(self, "GeoForm", "El nugget debe ser menor que la meseta.")
+                return
+            two = mode.currentData() == "manual" and nst.value() == 2
+            if two and not (0 < sill2.value() and nug.value() + sill2.value() < sill.value()):
+                QtWidgets.QMessageBox.warning(self, "GeoForm", "La meseta parcial de la 2.ª estructura debe ser > 0 y "
+                                              "nugget + meseta 2.ª menor que la meseta.")
                 return
             if smin.value() > smax.value():
                 QtWidgets.QMessageBox.warning(self, "GeoForm", "El mínimo de muestras supera al máximo.")
@@ -859,10 +893,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 "mode": mode.currentData(), "model": model.currentData(),
                 "nugget": nug.value() if man else None, "sill": sill.value() if man else None,
                 "range": rng.value() if man else None, "ratios": [semi.value(), minor.value()],
-                "bearing": bearing.value(), "plunge": plunge.value(), "dip": dip.value()}
+                "bearing": bearing.value(), "plunge": plunge.value(), "dip": dip.value(), "structures": nst.value(),
+                "sill2": sill2.value() if two else None, "range2": rng2.value() if two else None}
             r = [s.value() for s in radii]
             self.project.cfg["search"] = {"min": smin.value(), "max": smax.value(),
-                                          "radii": [x or 1e9 for x in r] if any(r) else None}  # 0 = sin límite
+                                          "radii": [x or 1e9 for x in r] if any(r) else None,  # 0 = sin límite
+                                          **{k: s.value() for k, s in (("octant", soct), ("per_hole", shole))
+                                             if s.value()}}  # 0 = sin la clave: la búsqueda de siempre
             self.log(f"Variograma {self.project.cfg['variogram']} · búsqueda {self.project.cfg['search']}")
             self.rebuild(estimate_only=True)
 
@@ -1042,6 +1079,10 @@ class MainWindow(QtWidgets.QMainWindow):
         folder = menu.addAction("Todo a una carpeta (DXF / OBJ / bloques CSV / reporte TXT)…")
         menu.addAction("Informe PDF…", lambda: self._export_report("pdf"))
         menu.addAction("Informe HTML…", lambda: self._export_report("html"))
+        menu.addSeparator()  # formatos de texto opcionales (2026-12-07)
+        menu.addAction("Grillas ESRI ASCII: topografía y techos (.asc)…", lambda: self._export_extra("asc"))
+        menu.addAction("Bloques en texto para importar en Surpac (CSV + LEEME)…", lambda: self._export_extra("surpac"))
+        menu.addAction("Bloques en texto para importar en Micromine (CSV)…", lambda: self._export_extra("micromine"))
         if menu.exec(QtGui.QCursor.pos()) is not folder:
             return
         out = QtWidgets.QFileDialog.getExistingDirectory(self, "Carpeta de exportación")
@@ -1050,6 +1091,27 @@ class MainWindow(QtWidgets.QMainWindow):
 
             for f in export_all(self.project, out):
                 self.log(f"Exportado: {f}")
+
+    def _export_extra(self, fmt):
+        """Grillas .asc o bloques en texto para Surpac / Micromine, a una carpeta (export.py)."""
+        if fmt != "asc" and self.project.blocks is None:
+            QtWidgets.QMessageBox.information(self, "GeoForm", "Primero estima el modelo de bloques.")
+            return
+        out = QtWidgets.QFileDialog.getExistingDirectory(self, "Carpeta de exportación")
+        if not out:
+            return
+        from . import export
+
+        try:
+            files = {"asc": lambda: export.write_asc_grids(self.project, out),
+                     "surpac": lambda: export.write_block_surpac(self.project, os.path.join(out, "block_model_surpac.csv")),
+                     "micromine": lambda: [export.write_block_micromine(
+                         self.project, os.path.join(out, "block_model_micromine.csv"))]}[fmt]()
+        except (OSError, ValueError) as e:
+            QtWidgets.QMessageBox.critical(self, "GeoForm", f"No se pudo exportar: {e}")
+            return
+        for f in files:
+            self.log(f"Exportado: {f}")
 
     def _export_report(self, ext):
         """Informe técnico del proyecto en PDF o HTML (report_doc)."""
@@ -1482,6 +1544,7 @@ class ParametersDialog(QtWidgets.QDialog):
         self.method = QtWidgets.QComboBox()
         self.method.addItems(["kriging", "idw", "nearest"])
         self.method.addItem("kriging simple (media conocida)", "simple_kriging")  # rótulo ≠ clave: va en el dato
+        self.method.addItem("kriging universal (deriva lineal)", "universal_kriging")
         self.method.setCurrentIndex(max(0, self.method.findText(project.cfg["method"]),
                                         self.method.findData(project.cfg["method"])))
         self.method.setToolTip("Kriging ordinario, inverso de la distancia, vecino más cercano o kriging simple "
@@ -1558,6 +1621,8 @@ class ParametersDialog(QtWidgets.QDialog):
             self.faults.setItem(r, j, QtWidgets.QTableWidgetItem(f"{v:.1f}" if j else str(v)))
         self.faults.item(r, 0).setData(QtCore.Qt.UserRole, fl.get("points") or [])  # viaja con la fila
         self.faults.setItem(r, 6, QtWidgets.QTableWidgetItem(", ".join(fl.get("affects") or [])))
+        self.faults.item(r, 6).setData(QtCore.Qt.UserRole, fl.get("affects") or [])  # se conserva si el texto no vale
+        self.faults.item(r, 6).setToolTip("Unidades del proyecto: " + ", ".join(self.p.units) + " (vacío = todas)")
 
     def _fault_points(self):
         r = self.faults.currentRow()
@@ -1597,6 +1662,14 @@ class ParametersDialog(QtWidgets.QDialog):
             if self.faults.item(r, 0).data(QtCore.Qt.UserRole):  # sin puntos no se escribe la clave
                 c["faults"][-1]["points"] = self.faults.item(r, 0).data(QtCore.Qt.UserRole)
             aff = [n for u in self.faults.item(r, 6).text().split(",") if u.strip() for n in regroup(u.strip())]
+            bad, moves = check_affects(aff, c["stratigraphy"], c["intrusions"] + c["veins"])
+            if bad:  # nombre que no es unidad: se conserva el «Afecta a» anterior (como los cortes no válidos)
+                aff = [n for u in self.faults.item(r, 6).data(QtCore.Qt.UserRole) or [] for n in regroup(u)]
+                QtWidgets.QMessageBox.warning(self, "GeoForm", f"Falla {v[0]}: «Afecta a» nombra unidades que no "
+                                              f"existen ({', '.join(bad)}). Se conserva el valor anterior.")
+            elif not moves:
+                QtWidgets.QMessageBox.information(self, "GeoForm", f"Falla {v[0]}: con ese «Afecta a» no desplaza "
+                                                  "nada (un contacto se desplaza si sus dos unidades están en la lista).")
             if aff:  # vacío = todas: no se escribe la clave
                 c["faults"][-1]["affects"] = list(dict.fromkeys(aff))
         c["domain"] = None if self.domain.currentIndex() == 0 else regroup(self.domain.currentText())[0]

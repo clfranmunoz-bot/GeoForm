@@ -51,6 +51,107 @@ def section_series(sec, n, step, bounds, taken=()):
     return out
 
 
+# -- secciones quebradas (fence): sección vertical que sigue una polilínea en planta, desplegada --------
+def fence_segments(points, bounds):
+    """Tramos de la polilínea `points` [[x, y], ...] recortados a la planta del modelo (como _chord) ->
+    (A inicio recortado, U dirección unitaria, L largo recortado, S0 distancia acumulada al inicio), uno por
+    tramo y en orden; un tramo fuera de la planta queda con L = 0 (los índices siguen a los vértices)."""
+    lo, hi = np.array(bounds).reshape(3, 2).T
+    v = np.array([[*q[:2], 0.0] for q in points], float)
+    A, U, L = [], [], []
+    for a, b in zip(v[:-1], v[1:]):
+        d = np.linalg.norm(b - a)
+        u = (b - a) / d if d > 0 else np.array([1.0, 0.0, 0.0])
+        t0, t1 = _chord(a, u, lo, hi)
+        t0, t1 = max(t0, 0.0), min(t1, d)
+        A.append(a + t0 * u if t1 > t0 else a)
+        U.append(u)
+        L.append(max(t1 - t0, 0.0))
+    L = np.array(L)
+    return np.array(A), np.array(U), L, np.concatenate([[0.0], np.cumsum(L)[:-1]])
+
+
+def fence_xy(segs, h):
+    """Distancia(s) acumulada(s) h -> puntos (x, y, 0) sobre la polilínea recortada."""
+    A, U, L, S0 = segs
+    k = np.flatnonzero(L > 0)
+    h = np.atleast_1d(np.asarray(h, float))
+    i = k[np.clip(np.searchsorted(S0[k], h, side="right") - 1, 0, len(k) - 1)]
+    return A[i] + (h - S0[i])[:, None] * U[i]
+
+
+def fence_project(segs, q, tol):
+    """Proyecta puntos q (n, 3) al tramo más cercano (distancia al segmento en planta) -> (h acumulada,
+    máscara de los que quedan a menos de `tol`)."""
+    A, U, L, S0 = segs
+    q = np.asarray(q, float).reshape(-1, 3)
+    best, h = np.full(len(q), np.inf), np.full(len(q), np.nan)
+    for a, u, l, s0 in zip(A, U, L, S0):
+        if l <= 0:
+            continue
+        t = np.clip((q[:, :2] - a[:2]) @ u[:2], 0.0, l)  # acotado: no se pierde el lado exterior de un quiebre
+        d = np.linalg.norm(q[:, :2] - (a[:2] + t[:, None] * u[:2]), axis=1)
+        k = d < best
+        best[k], h[k] = d[k], s0 + t[k]
+    return h, best < tol
+
+
+def fence_grid(model, points, n=260):
+    """Malla del corte desplegado: H = distancia acumulada a lo largo de la polilínea (desde 0), E = cota y
+    P = puntos 3D del motor (z = -elev), como section_grid; + distancias de los quiebres (una por vértice
+    interior, en orden, para rotularlos B, C…)."""
+    lo, hi = np.array(model.grid.bounds).reshape(3, 2).T
+    segs = fence_segments(points, model.grid.bounds)
+    total = segs[2].sum()
+    if total <= 0:
+        raise ValueError("la sección quebrada no corta la planta del modelo")
+    H, E = np.meshgrid(np.linspace(0.0, total, n), np.linspace(-hi[2], -lo[2], n))
+    P = fence_xy(segs, H.ravel())
+    P[:, 2] = -E.ravel()
+    return H, E, P, segs[3][1:]
+
+
+def fence_traces(project, segs, tol):
+    """[(array [h, elev], lith)] tramos de sondaje a menos de `tol` m de la polilínea, desplegados."""
+    from .model import _point_at_depth, hole_path
+
+    out = []
+    for hid, ints in project.intervals.items():
+        x, y, z, az, dip = project.collars[hid]
+        mds, path = hole_path(x, y, z, az, dip, project.surveys.get(hid, []))
+        for f, t, lith in ints:
+            q = np.array([_point_at_depth(mds, path, d) for d in np.linspace(f, t, max(2, int((t - f) / 2)))])
+            h, near = fence_project(segs, q, tol)
+            if near.any():
+                out.append((np.c_[h[near], -q[near, 2]], lith))
+    return out
+
+
+def fence_section(name, points, width):
+    """Sección guardada quebrada; x/y/azimut = primer vértice y rumbo del primer tramo (compatibilidad)."""
+    pts = [[float(x), float(y)] for x, y in points]
+    dx, dy = np.subtract(pts[1], pts[0])
+    return {"name": name, "x": pts[0][0], "y": pts[0][1], "azimuth": float(np.degrees(np.arctan2(dx, dy)) % 360),
+            "width": float(width), "points": pts}
+
+
+def parse_vertices(text):
+    """Vértices «x, y» uno por línea (tabulador, «;» o coma; con «;» o tabulador vale la coma decimal; desde
+    la 3.ª columna se ignora, p. ej. el nombre del sondaje). Salta filas que no empiezan con dos números y
+    vértices repetidos seguidos. -> [[x, y], ...]"""
+    out = []
+    for line in text.splitlines():
+        sep = "\t" if "\t" in line else ";" if ";" in line else ","
+        parts = [v.strip().replace(",", ".") if sep != "," else v.strip() for v in line.split(sep)]
+        try:
+            q = [float(v) for v in parts[:2]]
+        except ValueError:
+            continue
+        if len(q) == 2 and (not out or q != out[-1]):
+            out.append(q)
+    return out
+
+
 def hole_traces(project, origin, normal, tol):
     """[(puntos en elevación proyectados al plano, lith)] tramos de sondaje a menos de `tol` m del plano."""
     from .model import _point_at_depth, hole_path
@@ -148,7 +249,10 @@ class SectionView(QtWidgets.QWidget):
         series.setToolTip("Secciones paralelas a la activa, cada N m, dentro de la planta del modelo")
         sheet = QtWidgets.QPushButton("Lámina PDF…")
         sheet.setToolTip("Lámina para imprimir (A4 apaisado, escala 1:N, sin exageración vertical)")
-        for w in (QtWidgets.QLabel("Secciones"), self.saved, save, drop, series):
+        self.series = series
+        fence = QtWidgets.QPushButton("Quebrada…")
+        fence.setToolTip("Sección vertical que sigue una polilínea en planta (p. ej. por varios sondajes), desplegada")
+        for w in (QtWidgets.QLabel("Secciones"), self.saved, save, drop, series, fence):
             bar3.addWidget(w)
         bar3.addStretch(1)
         bar3.addWidget(sheet)
@@ -157,6 +261,7 @@ class SectionView(QtWidgets.QWidget):
         save.clicked.connect(self._save_section)
         drop.clicked.connect(self._drop_section)
         series.clicked.connect(self._series)
+        fence.clicked.connect(self._new_fence)
         sheet.clicked.connect(self._export_sheet)
         from pyvistaqt import QtInteractor
 
@@ -170,6 +275,7 @@ class SectionView(QtWidgets.QWidget):
         v.addWidget(self.hint)
 
         self.axis.currentIndexChanged.connect(self._preset)
+        self.axis.activated.connect(self._leave_fence)  # salida de una quebrada: elegir un perfil recto
         self.az.valueChanged.connect(self._az_changed)
         self.x.valueChanged.connect(self._point_changed)
         self.y.valueChanged.connect(self._point_changed)
@@ -202,12 +308,34 @@ class SectionView(QtWidgets.QWidget):
                 w.setValue(v)
                 w.blockSignals(False)
             self._az_changed(draw=False)
+        self._lock()
         self.draw()
+
+    def _fence(self):
+        """Vértices de la sección activa si es quebrada (cfg["section"]["points"]), si no None."""
+        p = self.win.project
+        return p.cfg["section"].get("points") if p is not None else None
+
+    def _lock(self):
+        """Con una quebrada activa, X/Y/azimut, posición y serie no aplican (el ancho sí)."""
+        for w in (self.x, self.y, self.az, self.pos, self.series):
+            w.setEnabled(not self._fence())
+
+    def _leave_fence(self, i):
+        p = self.win.project
+        if p is None or p.model is None or not self._fence():
+            return
+        p.cfg["section"] = {k: v for k, v in p.cfg["section"].items() if k != "points"}
+        self._lock()
+        self._preset(i)
 
     def _plane(self):
         """(normal, origen, dirección) de la sección de los controles; la guarda en cfg["section"]."""
         p = self.win.project
         old = p.cfg["section"]
+        if old.get("points"):  # quebrada: x/y/azimut = 1.er tramo (fijos); solo cambia el ancho
+            p.cfg["section"] = {**old, "width": self.tol.value()}
+            return scene.section_plane(p.cfg["section"], p.model.grid.bounds)
         # X/Y muestran metros enteros: si siguen mostrando el punto guardado, se conserva el exacto (el del PDF)
         x, y = (old[k] if old.get(k) is not None and abs(w.value() - old[k]) <= 0.5 else w.value()
                 for k, w in (("x", self.x), ("y", self.y)))
@@ -216,6 +344,8 @@ class SectionView(QtWidgets.QWidget):
         return scene.section_plane(sec, p.model.grid.bounds)
 
     def _preset(self, i):
+        if self._fence():  # lo resuelve _leave_fence (activated llega después)
+            return
         if i < 2:  # E-O y N-S son azimut 90 y 180 (mismo lado de cámara que antes: sur / oeste)
             self.az.blockSignals(True)
             self.az.setValue((90, 180)[i])
@@ -274,6 +404,12 @@ class SectionView(QtWidgets.QWidget):
         p = self.win.project
         if p is None or p.model is None:
             return
+        if self._fence():
+            if fence_segments(self._fence(), p.model.grid.bounds)[2].sum() > 0:
+                return self._draw_fence(keep_camera)
+            # el modelo cambió y la quebrada ya no lo corta: se vuelve al perfil recto
+            p.cfg["section"] = {k: v for k, v in p.cfg["section"].items() if k != "points"}
+            self._lock()
         m, (normal, origin, along) = p.model, self._plane()
         toward = -1.0  # la cámara mira hacia +normal, desde el lado negativo (sur en E-O / oeste en N-S)
         off = np.array(normal) * toward  # desplaza líneas hacia la cámara: siempre sobre las caras
@@ -367,6 +503,109 @@ class SectionView(QtWidgets.QWidget):
         if w.slice_on.isChecked() and w.slice_dir.currentIndex() == 3:  # el corte 3D sigue a este perfil
             w._apply_slicer()
 
+    def _draw_fence(self, keep_camera=False):
+        """Sección quebrada desplegada en un plano «E-O» propio: x = distancia acumulada, y = 0, z = cota.
+        Campos evaluados en la malla desplegada (fence_grid); quiebres con línea punteada y letra.
+        shortcut: el corte 3D («Sección del Perfil 2D») no la sigue (usa el 1.er tramo); hacerlo si se pide."""
+        import pyvista as pv
+
+        p = self.win.project
+        m = p.model
+        self._plane()  # toma el ancho
+        pts, tol, ve = self._fence(), self.tol.value(), self.ve.value()
+        segs = fence_segments(pts, m.grid.bounds)
+        H, E, P = fence_grid(m, pts, n=200)[:3]
+        breaks = segs[3][1:]
+        total = float(segs[2].sum())
+        off = np.array([0.0, -1.0, 0.0])  # hacia la cámara (mira hacia +y)
+        cam = self.view.camera_position if keep_camera and self.view.renderer.actors else None
+        pl = self.view
+        pl.clear()
+        sc = scene.colors()
+        pl.set_background(sc["bg"][0], top=sc["bg"][1])
+        g = pv.StructuredGrid(H, np.zeros_like(H), E)
+        q = fence_xy(segs, g.points[:, 0])  # puntos de la malla desplegada -> motor
+        q[:, 2] = -g.points[:, 2]
+        g.point_data["topo"] = m.field_at(m.surfaces["Topografía"], q)
+        for u in p.units:
+            g.point_data[f"s:{u}"] = m.field_at(m.solids[u], q)
+        for i, fv in enumerate(m.fault_values):
+            g.point_data[f"f{i}"] = m.field_at(fv, q)
+        for k, field in enumerate(m.custom.values()):
+            g.point_data[f"c{k}"] = m.field_at(field, q)
+        g = g.triangulate()  # como el corte de section_faces: diferencias lineales en cada triángulo
+        for u, face in scene.unit_faces(p, g):
+            pl.add_mesh(face, color=scene.unit_color(p, u), lighting=False, name=f"f:{u}")
+            edge = face.extract_feature_edges(boundary_edges=True, feature_edges=False, manifold_edges=False)
+            if edge.n_points:
+                pl.add_mesh(edge.translate(off * 0.5, inplace=False), color=theme.SCENE_EDGE, line_width=1.0, opacity=0.6)
+        for name, color, lw in ([("topo", sc["text"], 2.2)] + [(f"f{i}", "#e11d48", 2.6) for i in range(len(m.fault_values))]
+                                + [(f"c{k}", theme.AMBER, 2.0) for k in range(len(m.custom))]):
+            tr = g.contour([0.0], scalars=name)
+            if tr.n_points:
+                pl.add_mesh(tr.translate(off, inplace=False), color=color, line_width=lw)
+        cp, cols = [], []
+        for he, lith in fence_traces(p, segs, tol):
+            P3 = np.c_[he[:, 0], np.zeros(len(he)), he[:, 1]] + off * 2
+            pl.add_mesh(pv.lines_from_points(P3), color=sc["text"], line_width=1.6, opacity=0.9)
+            cp += [P3[0], P3[-1]]
+            cols += [scene.unit_color(p, lith) if lith in p.units else theme.TEXT3] * 2
+        if cp:
+            c = pv.PolyData(np.array(cp))
+            c["rgb"] = np.array([[int(s[i:i + 2], 16) for i in (1, 3, 5)] for s in cols], np.uint8)
+            pl.add_mesh(c, scalars="rgb", rgb=True, point_size=7, render_points_as_spheres=True)
+        for unit, q3 in p.cfg["picks"].items():  # guardados como (x, y, cota): se proyectan como los sondajes
+            q3 = np.asarray(q3, float).reshape(-1, 3)
+            h, near = fence_project(segs, q3, tol)
+            if near.any() and unit in p.units:
+                pl.add_mesh(pv.PolyData(np.c_[h[near], np.zeros(near.sum()), q3[near, 2]] + off * 3),
+                            color=scene.unit_color(p, unit), point_size=13, render_points_as_spheres=True)
+        lab_pts, labs = [], []
+        for u in p.units:
+            f = m.field_at(m.solids[u], P)
+            if (f > 0).sum() > 25:
+                k = int(np.argmax(f))
+                lab_pts.append([H.ravel()[k], 0.0, E.ravel()[k]] + off * 4)
+                labs.append(u)
+        top = float(E[m.field_at(m.surfaces["Topografía"], P).reshape(H.shape) > 0].max())
+        lo_e = float(E.min())
+        frame = np.array([[0, 0, lo_e], [total, 0, lo_e], [total, 0, top], [0, 0, top], [0, 0, lo_e]], float)
+        pl.add_mesh(pv.lines_from_points(frame + off * 2), color="#a21caf", line_width=1.6)
+        dash = (top - lo_e) / 60  # línea punteada a mano (trazos sueltos), como planned_mesh
+        z0 = np.arange(lo_e, top, 2 * dash)
+        letters = [chr(ord("B") + i) for i in range(len(breaks))]
+        for b in breaks:
+            seg = np.c_[np.full(2 * len(z0), b), np.zeros(2 * len(z0)), np.c_[z0, np.minimum(z0 + dash, top)].ravel()]
+            lines = np.c_[np.full(len(z0), 2), np.arange(0, 2 * len(z0), 2), np.arange(1, 2 * len(z0), 2)].ravel()
+            pl.add_mesh(pv.PolyData(seg + off * 3, lines=lines), color=sc["text"], line_width=1.2)
+        ends = [(0.0, "A"), *zip(breaks, letters), (total, "A'")]
+        pl.add_point_labels(np.array([[h, 0, top] for h, _ in ends]) + off * 4, [s for _, s in ends], font_size=14,
+                            text_color=sc["text"], bold=True, shape=None, show_points=False, always_visible=True,
+                            font_family="arial")
+        if labs:
+            pl.add_point_labels(np.array(lab_pts), labs, font_size=13, text_color="white", bold=True,
+                                shape=None, show_points=False, always_visible=True, font_family="arial", shadow=True)
+        pl.set_scale(zscale=ve)
+        pl.enable_parallel_projection()
+        pl.enable_anti_aliasing("fxaa")
+        pl.add_text(f"Sección quebrada  ·  {len(pts) - 1} tramos  ·  largo {total:,.0f} m  ·  ancho {tol:.0f} m  ·  "
+                    f"V ×{ve:g}  ·  línea punteada = quiebre", position="upper_left", font_size=8, color=sc["text"],
+                    font="arial")
+        if cam:
+            pl.camera_position = cam
+        else:
+            c = np.array([total / 2, 0.0, (lo_e + top) / 2 * ve])
+            pl.camera.focal_point = c
+            pl.camera.position = c + off * 5000
+            pl.camera.up = (0, 0, 1)
+            pl.reset_camera()
+            wpx, hpx = max(self.view.width(), 1), max(self.view.height(), 1)
+            pl.camera.parallel_scale = 1.15 * max((top - lo_e) * ve / 2, total / 2 * hpx / wpx)
+        pl.render()
+        n = sum(len(v) for v in p.cfg["picks"].values())
+        self.hint.setText(f"Sección quebrada desplegada: distancia a lo largo de la polilínea (A → A'), quiebres B, C… · "
+                          f"el corte 3D no la sigue · {n} puntos trazados. Elige un perfil recto en la lista para salir.")
+
     # -- edición --------------------------------------------------------------------
     def _click(self, xyz):
         """Clic en el perfil (coordenadas de mundo en elevación) -> punto de contacto en el plano."""
@@ -376,7 +615,10 @@ class SectionView(QtWidgets.QWidget):
         normal, origin, _ = self._plane()
         q = np.array(xyz, float)
         q[2] /= self.ve.value()  # deshace la exageración vertical
-        q = (q - ((q - origin) @ normal) * normal).tolist()  # al plano del perfil
+        if self._fence():  # quebrada: x de la vista = distancia acumulada -> (x, y) real sobre la polilínea
+            q = [*fence_xy(fence_segments(self._fence(), p.model.grid.bounds), q[0])[0, :2], q[2]]
+        else:
+            q = (q - ((q - origin) @ normal) * normal).tolist()  # al plano del perfil
         unit = self.unit.currentText()
         p.cfg["picks"].setdefault(unit, []).append([round(v, 2) for v in q])
         self._history.append(unit)
@@ -420,7 +662,8 @@ class SectionView(QtWidgets.QWidget):
         p = self.win.project
         if p is None or p.model is None or i < 0:
             return
-        p.cfg["section"] = {k: p.cfg["sections"][i][k] for k in ("x", "y", "azimuth", "width")}
+        s = p.cfg["sections"][i]
+        p.cfg["section"] = {k: s[k] for k in ("x", "y", "azimuth", "width") + (("points",) if "points" in s else ())}
         unit = self.unit.currentText()  # refresh() rellena la lista de unidades: conservar la de «Trazar contacto»
         self.refresh()
         self.unit.setCurrentText(unit)
@@ -478,6 +721,58 @@ class SectionView(QtWidgets.QWidget):
                      + (f" ({new[0]['name']} a {new[-1]['name']})" if new else "")
                      + (f"; {n.value() - len(new)} fuera del modelo" if len(new) < n.value() else ""))
 
+    def _new_fence(self):
+        """Diálogo de sección quebrada: vértices «x, y» en orden (a mano, pegados o desde los collares)."""
+        p = self.win.project
+        if p is None or p.model is None:
+            return
+        d = QtWidgets.QDialog(self)
+        d.setWindowTitle("Sección quebrada")
+        f = QtWidgets.QFormLayout(d)
+        name = QtWidgets.QLineEdit(f"Quebrada {len(p.cfg['sections']) + 1}")
+        holes = QtWidgets.QListWidget(selectionMode=QtWidgets.QAbstractItemView.ExtendedSelection)
+        holes.addItems(sorted(p.collars))
+        holes.setMaximumHeight(150)
+        add = QtWidgets.QPushButton("Agregar sondajes seleccionados ↓")
+        text = QtWidgets.QPlainTextEdit()
+        text.setPlaceholderText("x, y   (un vértice por línea, en orden; desde la 3.ª columna se ignora)")
+        width = QtWidgets.QDoubleSpinBox(minimum=2, maximum=200, value=self.tol.value(), decimals=0, suffix=" m")
+
+        def append(items):
+            for it in items:
+                x, y = p.collars[it.text()][:2]
+                text.appendPlainText(f"{x:.2f}, {y:.2f}, {it.text()}")
+
+        add.clicked.connect(lambda: append(sorted(holes.selectedItems(), key=holes.row)))
+        holes.itemDoubleClicked.connect(lambda it: append([it]))
+        f.addRow(QtWidgets.QLabel("Doble clic en un sondaje lo agrega al final; el orden de las líneas es el de la "
+                                  "polilínea.\nLa sección se dibuja desplegada (distancia acumulada).", objectName="Muted"))
+        f.addRow("Nombre", name)
+        f.addRow("Collares", holes)
+        f.addRow("", add)
+        f.addRow("Vértices", text)
+        f.addRow("Ancho de proyección", width)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.rejected.connect(d.reject)
+        f.addRow(bb)
+
+        def ok():
+            pts = parse_vertices(text.toPlainText())
+            if len(pts) < 2 or not name.text().strip():
+                QtWidgets.QMessageBox.warning(d, "GeoForm", "Escribe un nombre y al menos dos vértices distintos.")
+            elif fence_segments(pts, p.model.grid.bounds)[2].sum() <= 0:
+                QtWidgets.QMessageBox.warning(d, "GeoForm", "La polilínea no corta la planta del modelo.")
+            else:
+                d.accept()
+
+        bb.accepted.connect(ok)
+        if not d.exec():
+            return
+        sec = fence_section(name.text().strip(), parse_vertices(text.toPlainText()), width.value())
+        self._store([sec])
+        self._use_section(self.saved.currentIndex())
+        self.win.log(f"Sección quebrada guardada: {sec['name']} ({len(sec['points']) - 1} tramos)")
+
     def _export_sheet(self):
         p = self.win.project
         if p is None or p.model is None:
@@ -486,7 +781,8 @@ class SectionView(QtWidgets.QWidget):
         cur, keys = p.cfg["section"], ("x", "y", "azimuth", "width")
         sel = next((s for s in p.cfg["sections"] if s["name"] == self.saved.currentText()), None)
         # la elegida, si no se movió desde entonces (los controles redondean al metro)
-        if sel is None or not np.allclose([sel[k] for k in keys], [cur[k] for k in keys], rtol=0, atol=0.51):
+        if sel is None or sel.get("points") != cur.get("points") \
+                or not np.allclose([sel[k] for k in keys], [cur[k] for k in keys], rtol=0, atol=0.51):
             sel = {"name": "Sección activa", **cur}
         secs = [sel]
         if p.cfg["sections"]:
@@ -580,6 +876,65 @@ def demo():
     assert p.cfg["section"]["x"] == round(q["x"]) + 3, p.cfg["section"]
     view.view.close()
     app.processEvents()
+
+    # -- secciones quebradas --------------------------------------------------------------------------
+    m = p.model
+    # (a) 2 vértices alineados con la recta a 45°, más allá de la planta: misma grilla y mismas unidades
+    n45, o45, u45 = scene.section_plane({"x": None, "y": None, "azimuth": 45.0}, b)
+    Hs, Es, Ps = section_grid(m, o45, u45)
+    Hf, Ef, Pf, br = fence_grid(m, [(o45 - 3000 * u45)[:2], (o45 + 3000 * u45)[:2]])
+    assert len(br) == 0 and np.array_equal(Ef, Es) and np.allclose(Hf, Hs - Hs[0, 0], rtol=0, atol=1e-6)
+    assert np.allclose(Pf, Ps, rtol=0, atol=1e-6) and np.array_equal(m.label_at(Pf), m.label_at(Ps))
+    # (b) L: 1.er tramo de 400 m que nace 100 m fuera de la planta (queda en 300) y 2.º de 300 m al norte
+    L_pts = [[lo[0] - 100, lo[1] + 100], [lo[0] + 300, lo[1] + 100], [lo[0] + 300, lo[1] + 400]]
+    segs = fence_segments(L_pts, b)
+    assert np.allclose(segs[2], [300, 300]) and np.allclose(segs[3], [0, 300])
+    H, E, P, br = fence_grid(m, L_pts)
+    assert np.isclose(H.max(), 600) and H.min() == 0 and np.allclose(br, [300])
+    two = H.ravel() > 300 + 1e-9  # los puntos del 2.º tramo están sobre x = lo + 300, a y = lo + 100 + (h - 300)
+    assert np.allclose(P[two, 0], lo[0] + 300) and np.allclose(P[two, 1], lo[1] + 100 + H.ravel()[two] - 300)
+    h, near = fence_project(segs, [[lo[0] + 300, lo[1] + 250, 0.0]], 1.0)
+    assert near[0] and np.isclose(h[0], 450) and np.allclose(fence_xy(segs, h)[0, :2], [lo[0] + 300, lo[1] + 250])
+    # (c) sondajes sintéticos: vertical a 10 m del 2.º tramo (h = 300 + 150), otro a 40 m (fuera de ±25 m) y
+    # uno en la esquina exterior del quiebre (14,1 m del vértice: h = 300)
+    fake = SimpleNamespace(collars={k: (x, y, 0.0, 0.0, -90.0) for k, x, y in (
+        ("V", lo[0] + 310, lo[1] + 250), ("Lejos", lo[0] + 340, lo[1] + 250), ("Esq", lo[0] + 310, lo[1] + 90))},
+        surveys={k: [(100.0, 0.0, -90.0)] for k in ("V", "Lejos", "Esq")},
+        intervals={k: [(0.0, 100.0, "Porfido")] for k in ("V", "Lejos", "Esq")})
+    ftr = fence_traces(fake, segs, 25.0)
+    assert len(ftr) == 2 and np.allclose(ftr[0][0][:, 0], 450) and np.allclose(ftr[1][0][:, 0], 300), ftr
+    assert np.isclose(np.ptp(ftr[0][0][:, 1]), 100)  # vertical: 100 m de cota
+    # vértices pegados y sección guardada; (d) guardar/abrir conserva los puntos
+    assert parse_vertices("x, y\n1, 2, DDH-1\n1, 2\n3;4,5\n\n7\t8") == [[1, 2], [3, 4.5], [7, 8]]
+    fs = fence_section("L", L_pts, 25)
+    assert fs["points"] == L_pts and np.isclose(fs["azimuth"], 90) and (fs["x"], fs["y"]) == tuple(L_pts[0])
+    import os
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        q = Project.open(Project(None, sections=[q, fs]).save(os.path.join(tmp, "f.geoform")))
+        assert q.cfg["sections"][1] == fs and "points" not in q.cfg["sections"][0]
+    # vista: una quebrada guardada se dibuja desplegada y bloquea X/Y/azimut; un perfil recto la deja
+    view = SectionView(win)
+    p.cfg["sections"] = [q.cfg["sections"][0], fs]
+    view.refresh()
+    view._use_section(1)
+    assert p.cfg["section"]["points"] == L_pts and not view.az.isEnabled() and not view.x.isEnabled()
+    view.tol.setValue(30)  # el ancho sí cambia y conserva la polilínea
+    assert p.cfg["section"]["width"] == 30 and p.cfg["section"]["points"] == L_pts
+    acts = view.view.renderer.actors
+    assert any(k.startswith("f:") for k in acts), list(acts)
+    view._leave_fence(0)
+    assert "points" not in p.cfg["section"] and view.az.isEnabled() and view.az.value() == 90
+    view._use_section(0)
+    assert "points" not in p.cfg["section"]
+    # una quebrada que ya no corta el modelo (p. ej. el modelo se achicó): draw() vuelve al perfil recto sin fallar
+    p.cfg["section"] = {**p.cfg["section"], "points": [[lo[0] - 900, lo[1] - 900], [lo[0] - 500, lo[1] - 900]]}
+    view.draw()
+    assert "points" not in p.cfg["section"] and view.az.isEnabled()
+    view.view.close()
+    app.processEvents()
+    print(f"section2d: OK  quebrada en L: 600 m, quiebre a 300 m, {len(ftr)} sondajes proyectados")
     print(f"section2d: OK  caras a 45°: {len(faces)} unidades, {len(tr)} tramos de sondaje; serie de {len(ser)}")
 
 

@@ -27,7 +27,7 @@ ROW = 0.235                      # alto de fila de tabla
 CH = 0.066                       # ancho medio de un carácter a 8 pt (para repartir columnas)
 CLASS_COLORS = {"Medido": theme.SERIES[6], "Indicado": theme.AMBER, "Inferido": theme.RED}
 MODELS = {"spherical": "Esférico", "exponential": "Exponencial", "gaussian": "Gaussiano", "hole_effect": "Efecto hoyo"}
-METHODS = {"kriging": "Kriging ordinario", "simple_kriging": "Kriging simple", "idw": "Inverso de la distancia", "nearest": "Vecino más cercano"}
+METHODS = {"kriging": "Kriging ordinario", "simple_kriging": "Kriging simple", "universal_kriging": "Kriging universal (deriva lineal)","idw": "Inverso de la distancia", "nearest": "Vecino más cercano"}
 MONTHS = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre",
           "noviembre", "diciembre")
 SWATH = (("Este X", 25), ("Norte Y", 25), ("Elevación Z", 20))  # franjas (m) como en la pestaña Estadística
@@ -122,9 +122,16 @@ def _content(p):
                           f"{_n(len(veins), 'veta')}"),
              ("Fallas", f"{len(c['faults'])}"), ("Celda del modelo", f"{c['cell']:g} m"),
              ("Tendencia de los RBF", "cuadrática" if c["drift"] == "quadratic" else "lineal")]
+    if c.get("interpolant") == "spheroidal":
+        rg = c.get("interpolant_range") or 0
+        pairs.append(("Interpolante", f"Esferoidal, alcance {f'{rg:g} m' if rg else 'automático'}"))
+    if c["faults"]:
+        ff = c.get("fault_filter", 0)
+        pairs.append(("Filtro en fallas", f"{ff:g} m" if ff else "sin filtro"))
     if est:
         vc, sc = c["variogram"], c["search"]
         r3 = v.range_major * v.aniso_ratios
+        st2 = [(s[-2], s[-1]) for s in v.structures] if len(v.structures) > 1 else []  # [(meseta parcial, alcance)]
         radii = "sin límite de radio" if not sc["radii"] else "radios " + " / ".join(
             "∞" if r >= 1e9 else f"{r:g}" for r in sc["radii"]) + " m"
         pairs += [("Elemento", elu), ("Dominio", dom or "todas las unidades"),
@@ -132,12 +139,17 @@ def _content(p):
                   ("Top-cut", f"{c['topcut']:g} {un}" if c["topcut"] else "sin top-cut"),
                   ("Variograma", f"{MODELS[v.model_type]}, {'manual' if vc['mode'] == 'manual' else 'ajuste automático'}"),
                   ("Nugget / meseta", f"{v.nugget:.4f} / {v.sill:.4f}"),
-                  ("Alcances", " / ".join(f"{r:.0f}" for r in r3) + " m (mayor / semi / menor)"),
+                  ("Alcances", " / ".join(f"{r:.0f}" for r in r3)
+                   + (" m (mayor/semi/menor, la más larga)" if st2 else " m (mayor / semi / menor)")),
                   ("Orientación", f"az. {vc['bearing']:g}° · inm. {vc['plunge']:g}° · giro {vc['dip']:g}°")]
+        if st2:
+            pairs.append(("Estructuras", " + ".join(f"{s:.4f} a {r:.0f} m" for s, r in st2)))  # meseta parcial a alcance
         if dom:
             pairs += [("Bloque", " × ".join(f"{b:g}" for b in c["block"]) + " m"),
                       ("Método", METHODS.get(c["method"], c["method"])),
                       ("Búsqueda", f"{sc['min']}–{sc['max']} compósitos, {radii}")]
+            if c["soft_boundary"]:
+                pairs.append(("Borde blando", ", ".join(f"{u} {m:g} m" for u, m in c["soft_boundary"].items())))
             if c["smu"] != [1, 1, 1]:
                 pairs.append(("SMU", " × ".join(map(str, c["smu"])) + " bloques"))
     out += [("h", "Parámetros"), ("params", pairs), ("toc",)]
@@ -176,10 +188,20 @@ def _content(p):
                 "Izquierda: tonelaje por unidad. Derecha: perfil vertical del modelo (el del Perfil 2D) coloreado por "
                 "unidad, con los sondajes a menos del ancho de proyección y las fallas en rojo; escala 1:1."))
     if c["faults"]:
-        out.append(("tables", [_table("Fallas", ["Falla", "Dir. de manteo", "Manteo", "Geometría"],
-                                      [(f["name"], f"{f['dip_direction']:g}°", f"{f['dip']:g}°",
-                                        f"curva por {len(f['points'])} puntos" if len(f.get("points") or []) >= 3
-                                        else "plana") for f in c["faults"]], align="lrrl")]))
+        from .geomodel import fault_throw
+
+        tf = _table("Fallas", ["Falla", "Dir. de manteo", "Manteo", "Geometría", "Afecta a"],
+                    [(f["name"], f"{f['dip_direction']:g}°", f"{f['dip']:g}°",
+                      f"curva por {len(f['points'])} puntos" if len(f.get("points") or []) >= 3 else "plana",
+                      ", ".join(f.get("affects") or []) or "todas") for f in p.model.faults], align="lrrll")
+        # una tabla por falla con los números y formatos de FALLAS en Project.report() («—» = no lo desplaza)
+        tt = [_table(f"Salto vertical · {f['name']}", ["Techo de", "Salto (m)", "RIQ (m)", "Col."],
+                     [(k.removeprefix("Techo "), "—", "", "") if t is None else
+                      (k.removeprefix("Techo "), f"{t[0]:.1f}", f"{t[1]:.1f}", f"{t[2]}")
+                      for k, t in fault_throw(p.model, i).items()]) for i, f in enumerate(p.model.faults)]
+        # al lado de la de fallas si caben sin acortar textos (_Pages.table acorta pasado 1,2 × su ancho); si no, debajo
+        side = sum(_widths(tf)) + max(sum(_widths(t)) for t in tt) <= 1.2 * (W - GAP)
+        out += [("tables", [tf, tt])] if side else [("tables", [tf]), ("tables", [tt])]
 
     # 3 · datos y estimación
     if est:
@@ -193,6 +215,11 @@ def _content(p):
         txt += (f" Bloques estimados por {METHODS.get(c['method'], c['method']).lower()}; los swath comparan la media de "
                 "compósitos y de bloques por franjas." if p.blocks is not None else
                 " Sin dominio de estimación definido: no hay modelo de bloques ni recursos.")
+        soft = getattr(p, "soft_comp", None) if p.blocks is not None else None
+        if soft:
+            txt += (" Borde blando: a los datos de los bloques se suman " + ", ".join(
+                f"{k:,} compósitos de {u} a ≤ {c['soft_boundary'][u]:g} m del contacto" for u, k in soft.items())
+                + f" ({p.n_est:,} datos de estimación en total; el variograma usa solo los del dominio).")
         out.append(("section", f"{n_sec} · Datos y estimación", txt, False))
         out.append(("tables", [_table(f"Estadística de compósitos · {elu}" + (" · antes del top-cut" if c["topcut"] else ""),
                                       list(st), [tuple(f"{x:,}" if k == "n" else f"{x:.3f}" for k, x in st.items())])]))
@@ -212,18 +239,20 @@ def _content(p):
         def vario(ax):
             h, g, n = v.omni
             r3 = v.range_major * v.aniso_ratios
-            hmax = max(h.max() if len(h) else 0.0, r3[0]) * 1.1
+            rr = [r for _s, r in st2] or [r3[0]]  # alcance de cada estructura (una sola: el mayor de siempre)
+            hmax = max(h.max() if len(h) else 0.0, *rr) * 1.1
             if len(h):
                 ax.scatter(h, g, s=5 + 35 * n / n.max(), color=theme.SERIES[0], alpha=0.85, edgecolors="none",
                            label="Experimental", zorder=3)
             hh = np.linspace(hmax / 400, hmax, 400)
             ax.plot(hh, v.sill - v.cov(hh), color=theme.SERIES[1], label=f"Modelo {MODELS[v.model_type].lower()}")
             ax.axhline(v.var, color=theme.TEXT2, lw=0.8, ls=(0, (1, 2)), label="Varianza")
-            ax.axvline(r3[0], color=theme.SERIES[1], lw=0.8, ls=(0, (2, 3)))
+            for r in rr:
+                ax.axvline(r, color=theme.SERIES[1], lw=0.8, ls=(0, (2, 3)))
             ax.set_xlim(0, hmax)
             ax.set_ylim(bottom=0)
-            ax.set_title(f"Variograma (omnidireccional)\nnugget {v.nugget:.3f} · meseta {v.sill:.3f} · {r3[0]:.0f} m",
-                         loc="left")
+            ax.set_title(f"Variograma (omnidireccional)\nnugget {v.nugget:.3f} · meseta {v.sill:.3f} · "
+                         f"{' + '.join(f'{r:.0f}' for r in rr)} m", loc="left")
             iso = np.allclose(v.aniso_ratios, 1)
             ax.set_xlabel("Distancia h (m)" if iso else "Distancia equivalente al eje mayor (m)")
             ax.set_ylabel("γ(h)")
@@ -317,6 +346,24 @@ def _content(p):
 
         out.append(("charts", 2.5, [_panel(gt_curve, 1.25, r=0.6, t=0.32), _panel(cls_bars, 1, l=0.75, t=0.32)],
                     "Toneladas y ley media sobre cada ley de corte; tonelaje y ley media por categoría."))
+        ind, row = p.indicator_probs(), []
+        if ind:  # mismos números que la sección KRIGING DE INDICADORES de Project.report()
+            bt = float(np.prod(b)) * d
+            row.append(_table("Kriging de indicadores · P(ley ≥ corte) por bloque",
+                              [f"Corte {el} {un}", "P media", "Bloques P ≥ 0,5", "Proporción", "t con P ≥ 0,5"],
+                              [(f"{x:.2f}", f"{np.nanmean(q):.2f}", f"{int((q >= 0.5).sum()):,}",
+                                f"{(q >= 0.5).sum() / max(np.isfinite(q).sum(), 1):.1%}", f"{(q >= 0.5).sum() * bt:,.0f}")
+                               for x, q in ind], align="rrrrr"))
+        if p.grade_shells:  # como ENVOLVENTES DE LEY de Project.report()
+            gst = getattr(p, "grade_shell_stats", {})
+            row.append(_table("Envolventes de ley (indicador)",
+                              [f"Corte {el} {un}", "Volumen (m³)", "Toneladas", "Ley media", "Metal (t)", "% con ley"],
+                              [(f"{x:.2f}", f"{vol:,.0f}") + ((f"{gst[x]['t']:,.0f}", f"{gst[x]['ley']:.3f}",
+                                                                f"{gst[x]['metal']:,.0f}", f"{gst[x]['frac_ley']:.1%}")
+                                                               if x in gst else ("—",) * 4)
+                               for x, (_f, vol, _m) in p.grade_shells.items()], align="rrrrrr"))
+        if row:
+            out.append(("tables", row))
         if p.pit is not None:
             from .pit import DEFAULTS as PIT
 
@@ -330,6 +377,23 @@ def _content(p):
                        [(f"Precio (US$/t {el})", f"{k['price']:,.0f}"), ("Recuperación", f"{k['recovery']:.0%}"),
                         ("Costo mina (US$/t)", f"{k['mine_cost']:g}"), ("Costo planta (US$/t)", f"{k['proc_cost']:g}"),
                         ("Bloque del pit (m)", f"{k['block']:g}")])]))
+
+    # sondajes planificados (planning.prognosis), si hay
+    if c["planned_holes"]:
+        from .planning import prognosis
+
+        n_sec += 1
+        out.append(("section", f"{n_sec} · Sondajes planificados", "Pronóstico de cada sondaje propuesto, trazado "
+                    "desde su collar sobre el modelo (cada 1 m): metros en el dominio y ley media de los bloques "
+                    "estimados que atraviesa en él.", True))
+        rs = [(h, prognosis(p, h)) for h in c["planned_holes"]]
+        out.append(("tables", [_table("Sondajes planificados",
+                                      ["Sondaje", "Collar X / Y / cota (m)", "Az. / inc. / largo",
+                                       f"m en {dom or 'dominio'}", f"Ley {el} ({un})"],
+                                      [(str(h["name"]), " / ".join(f"{x:,.0f}" for x in r["collar"]),
+                                        f"{h['azimuth']:g}° / {h['dip']:g}° / {h['length']:g} m", f"{r['dominio']:.0f}",
+                                        f"{r['ley']:.3f}" if np.isfinite(r["ley"]) else "—") for h, r in rs],
+                                      align="llrrr")]))
 
     # 5 · validación en sondajes (sigue en la misma página si cabe)
     n_sec += 1
@@ -366,6 +430,13 @@ def _content(p):
     notes = [f"Modelo geológico implícito (funciones de base radial, tendencia "
              f"{'cuadrática' if c['drift'] == 'quadratic' else 'lineal'}) interpolado desde los contactos en sondajes"
              + ("; las fallas separan bloques que se modelan por separado." if c["faults"] else ".")]
+    if c["faults"]:
+        notes.append("Salto vertical aparente de cada falla = cota del techo en el bloque yacente − en el colgante (> 0: "
+                     "colgante hundido); mediana, rango intercuartil (RIQ) y nº de columnas de la grilla en la franja de la traza; «—» = la falla no "
+                     "desplaza ese techo (columna «Afecta a»).")
+    if c.get("interpolant") == "spheroidal":
+        notes.append("Interpolante esferoidal: kriging dual con covarianza esférica de alcance finito (más allá del "
+                     "alcance el campo vuelve a la tendencia) en lugar de la spline de placa delgada.")
     if est:
         notes.append(f"Compósitos de {c['composite']:g} m; variograma ajustado por mínimos cuadrados ponderados por el "
                      "número de pares" + (" (fijado a mano en este proyecto)." if c["variogram"]["mode"] == "manual" else "."))
@@ -374,6 +445,13 @@ def _content(p):
     if gt:
         notes.append("Clasificación Medido / Indicado / Inferido según la varianza de kriging relativa a la meseta, la "
                      "distancia a los compósitos respecto del alcance y el número de sondajes del vecindario.")
+        if p.indicator_probs():
+            notes.append("Kriging de indicadores: kriging ordinario del indicador 0/1 (ley ≥ corte) con su propio "
+                         "variograma, recortado a [0, 1] y con corrección de relaciones de orden entre cortes (promedio "
+                         "de las pasadas hacia arriba y hacia abajo, GSLIB).")
+        if p.grade_shells:
+            notes.append("Envolventes de ley: RBF lineal del indicador ley ≥ corte (compósitos de todo el modelo), "
+                         "isosuperficie 0,5 en la grilla de bloques; volumen = bloques bajo la topografía con campo ≥ 0,5.")
     if p.pit is not None:
         notes.append("Pit óptimo exacto por clausura máxima (flujo máximo, equivalente a Lerchs-Grossmann) con "
                      "precedencia de 3 × 3 bloques en el banco superior (talud de ~45° con bloques cúbicos).")
@@ -890,6 +968,76 @@ def demo():
         # (e) exportar no cambia el proyecto, sus números ni el estilo de matplotlib de la GUI
         assert json.dumps(p.cfg, sort_keys=True) == cfg0 and p.report() == rep0 and dict(matplotlib.rcParams) == rc0
 
+        # (f) funciones nuevas en el informe. Por defecto: mismas 5 páginas que antes de agregarlas y ninguna sección
+        # nueva; la falla del demo sí suma «Afecta a» y su salto con los números de FALLAS en report()
+        new = ("Kriging de indicadores", "Envolventes de ley", "Sondajes planificados", "Borde blando", "Esferoidal",
+               "Estructuras")
+        export_html(p, html_)
+        doc = open(html_, encoding="utf-8").read()
+        assert n == 5 and not any(k in doc for k in new), [k for k in new if k in doc]
+        assert any("Falla Principal</td>" in r and ">todas</td>" in r for r in rows(doc))
+
+        def throw_rows(rep, doc):  # cada techo de FALLAS en report() tiene su fila en el HTML con los mismos números
+            k = 0
+            for ln in rep.splitlines():
+                m = re.match(r"\s{4}Techo (\S+)\s+(?:(no lo desplaza)|([-\d.]+) m\s+\(RIQ ([\d.]+) m, (\d+) columnas\))", ln)
+                if m:
+                    cells = [m.group(1), "—"] if m.group(2) else [m.group(1), *m.group(3, 4, 5)]
+                    assert any(all(f">{x}</td>" in r for x in cells) for r in rows(doc)), cells
+                    k += 1
+            return k
+        assert throw_rows(rep0, doc) == 3
+        # activadas: indicadores y envolventes (baratos, sin reconstruir), un planificado, borde blando, esferoidal
+        # y variograma de 2 estructuras (solo textos: los cálculos los prueban sus módulos)
+        hid = max(p.collars, key=lambda h: sum(t - f for f, t, u in p.intervals[h] if u == p.cfg["domain"]))
+        x, y, z, az, dip = p.collars[hid]  # junto al sondaje con más metros en el dominio
+        hole = {"name": "PL-1", "x": x + 20, "y": y, "elev": None, "azimuth": az, "dip": dip, "length": 300.0}
+        p.cfg.update(indicator_cutoffs=[0.5, 1.0], grade_shells=[0.5, 1.0], planned_holes=[hole],
+                     soft_boundary={"Volcanico": 30.0}, interpolant="spheroidal")
+        p.indicators()
+        p.envelopes()
+        p.soft_comp, n_est0 = {"Volcanico": 110}, p.n_est
+        p.n_est = len(p.comp[1]) + 110
+        cfg1, rep1 = json.dumps(p.cfg, sort_keys=True), p.report()
+        n2 = export_pdf(p, pdf)
+        data2, pages2 = pdf_pages(pdf)
+        assert data2.startswith(b"%PDF") and pages2 == n2 > n, (pages2, n2)
+        export_html(p, html_)
+        doc = open(html_, encoding="utf-8").read()
+        assert all(k in doc for k in new[:5]), [k for k in new if k not in doc]
+        sec = rep1.split("KRIGING DE INDICADORES")[1].split("ENVOLVENTES DE LEY")[0].splitlines()[2:4]
+        sec += rep1.split("ENVOLVENTES DE LEY")[1].split("PIT ÓPTIMO")[0].splitlines()[2:4]
+        assert len(sec) == 4
+        for ln in sec:  # [corte, P media, t con P ≥ 0,5] y [corte, volumen]
+            assert sum(r.startswith(f'<td class="">{ln.split()[0]}</td>') and all(f">{t}</td>" in r for t in ln.split())
+                       for r in rows(doc)) == 1, ln
+        q05 = dict(p.indicator_probs())[0.5]
+        frac = f"{(q05 >= 0.5).sum() / np.isfinite(q05).sum():.1%}"
+        assert any(r.startswith('<td class="">0.50</td>') and f">{frac}</td>" in r for r in rows(doc)), frac
+        from .planning import prognosis
+        r_ = prognosis(p, hole)
+        assert r_["dominio"] > 0 and np.isfinite(r_["ley"]), r_["tramos"]
+        assert any("PL-1</td>" in r and f">{r_['dominio']:.0f}</td>" in r and f">{r_['ley']:.3f}</td>" in r
+                   for r in rows(doc)), r_["ley"]
+        assert "110 compósitos de Volcanico a ≤ 30 m" in doc and f"{p.n_est:,} datos de estimación" in doc
+        assert "Esferoidal, alcance automático" in doc and "Filtro en fallas" in doc
+        assert "isosuperficie 0,5" in doc and "relaciones de orden" in doc and "covarianza esférica" in doc
+        # variograma de 2 estructuras: fila con cada estructura y el gráfico sin asumir una sola
+        from .estimation import Variogram
+        v0, p.vario = p.vario, Variogram(*p.comp, n_structures=2)
+        export_html(p, html_)
+        doc = open(html_, encoding="utf-8").read()
+        assert "Estructuras" in doc and all(f"a {r:.0f} m" in doc for *_s, r in p.vario.structures), p.vario.structures
+        assert export_pdf(p, pdf) == pdf_pages(pdf)[1]
+        # (c) exportar no cambió el proyecto ni el estilo; se deja todo como estaba
+        assert json.dumps(p.cfg, sort_keys=True) == cfg1 and dict(matplotlib.rcParams) == rc0
+        p.vario, p.n_est, p.soft_comp, p.grade_shells = v0, n_est0, {}, {}
+        for k in [k for k in p.blocks.cell_data if k.startswith("prob_")]:
+            del p.blocks.cell_data[k]
+        for k in ("indicator_cutoffs", "grade_shells", "planned_holes", "soft_boundary", "interpolant"):
+            p.cfg[k] = json.loads(cfg0)[k]
+        assert json.dumps(p.cfg, sort_keys=True) == cfg0 and p.report() == rep0
+
         # (c) proyecto solo geológico: PDF y HTML sin las secciones de estimación
         q = demo_project()
         q.cfg["cell"] = 15.0
@@ -912,6 +1060,13 @@ def demo():
         assert "2 · Datos y estimación" in doc and "Variograma" in doc and "Recursos" not in doc
         assert "Swath" not in doc and "3 · Validación en sondajes" in doc
         export_pdf(q, pdf)
+        # «Afecta a»: la falla solo desplaza los dos techos más profundos; el salto del HTML = FALLAS de report()
+        q.cfg["faults"] = [{**q.cfg["faults"][0], "affects": q.strat[-2:]}]
+        q.build(estimate=False)
+        export_html(q, html_)
+        doc, rq = open(html_, encoding="utf-8").read(), q.report()
+        assert rq.count("no lo desplaza") == len(q.strat) - 2 and throw_rows(rq, doc) == 3, rq
+        assert any(f">{', '.join(q.strat[-2:])}</td>" in r for r in rows(doc)) and ">todas</td>" not in doc
     print(f"report_doc: OK  PDF del demo {n} páginas; solo geología {nq} páginas ({len(data):,} B)")
 
 

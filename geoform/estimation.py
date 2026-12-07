@@ -187,7 +187,9 @@ class Variogram:
 
     def __init__(self, xyz, vals, lag=None, n_structures=1, model="spherical",
                  bearing=0.0, plunge=0.0, dip=0.0, aniso_ratios=(1.0, 1.0, 1.0), manual=None):
-        """manual = (nugget, meseta total, alcance mayor): manda sobre el ajuste (modo manual)."""
+        """manual = (nugget, meseta total, alcance mayor): manda sobre el ajuste (modo manual). Con 5 valores
+        (…, meseta parcial 2.ª, alcance 2.ª) fija dos estructuras: la 1.ª toma meseta − nugget − meseta 2.ª.
+        Las dos estructuras comparten modelo, orientación y razones de anisotropía."""
         self.var = float(np.var(vals))
         self.model_type = model
         ext = float(np.ptp(xyz, axis=0).max())
@@ -210,17 +212,24 @@ class Variogram:
         self.structures = self._fit_nested(*self.omni)
         if manual is not None:  # vacío (None) = el valor ajustado
             n0, s0, r0 = self.structures[0]
-            nug, sill, rng = (float(m if m is not None else f) for m, f in zip(manual, (n0, n0 + s0, r0)))
-            if not (0 <= nug < sill and rng > 0):
-                raise ValueError(f"Variograma manual inválido: nugget {nug:g}, meseta {sill:g}, alcance {rng:g} "
-                                 "(se pide 0 ≤ nugget < meseta y alcance > 0)")
-            self.structures = [(nug, sill - nug, rng)]  # (nugget, meseta parcial, alcance)
+            fit = [n0, n0 + sum(s[1] for s in self.structures), r0]  # una estructura: n0 + s0, como siempre
+            if len(manual) > 3:  # 2.ª estructura ajustada; si el ajuste dio una sola: la mitad de su meseta, el doble de alcance
+                fit += self.structures[1][1:] if len(self.structures) > 1 else [s0 / 2, 2 * r0]
+            nug, sill, rng, *st2 = (float(m if m is not None else f) for m, f in zip(manual, fit))
+            s2, r2 = st2 or (0.0, None)
+            if not (0 <= nug < sill and rng > 0 and (r2 is None or (0 < s2 < sill - nug and r2 > 0))):
+                raise ValueError(f"Variograma manual inválido: nugget {nug:g}, meseta {sill:g}, alcance {rng:g}"
+                                 + (f", 2.ª estructura meseta {s2:g} alcance {r2:g}" if r2 is not None else "")
+                                 + " (se pide 0 ≤ nugget < meseta, nugget + meseta 2.ª < meseta y alcances > 0)")
+            self.structures = [(nug, sill - nug - s2, rng)]  # (nugget, meseta parcial, alcance)
+            if r2 is not None:
+                self.structures.append((0.0, s2, r2))
 
         # Parámetros principales (primera estructura)
         self.nugget = self.structures[0][0] if self.structures else 0.0
         self.sill = sum(s[1] for s in self.structures) + self.nugget
         self.ranges = np.array([s[2] for s in self.structures]) if self.structures else np.array([self.lag * 3])
-        self.range_major = self.ranges[0]
+        self.range_major = self.ranges.max()  # anidado: alcance de la estructura más larga (una estructura: la misma)
         
         # Rangos aparentes en direcciones cardinales (para compatibilidad)
         self.range_h = self.range_major * self.aniso_ratios[0]
@@ -334,6 +343,17 @@ class Variogram:
                 f"major={self.range_major:.0f} m, ratios={self.aniso_ratios}")
 
 
+def search_kwargs(s, hole_ids=None):
+    """cfg["search"] -> parámetros de búsqueda del kriging. Claves opcionales "octant" (máx. de muestras por octante)
+    y "per_hole" (máx. por sondaje; usa hole_ids): ausentes o 0 = sin límite, la búsqueda de siempre."""
+    kw = dict(n_neighbors=s["max"], min_samples=s["min"], search_radii=s["radii"])
+    if s.get("octant"):
+        kw["max_per_octant"] = int(s["octant"])
+    if s.get("per_hole"):
+        kw.update(max_per_hole=int(s["per_hole"]), hole_ids=hole_ids)
+    return kw
+
+
 def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10.0), vario=None, method="kriging",
                        search=None):
     """Bloques regulares dentro del sólido `domain` del GeoModel, estimados con
@@ -354,11 +374,13 @@ def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10
     centers = np.asarray(vox.cell_centers().points)
     mask = model.label_at(centers) == k
     grade = np.full(len(centers), np.nan)
-    if method in ("kriging", "simple_kriging"):  # simple: media conocida = media de los compósitos del dominio
+    if method in ("kriging", "simple_kriging", "universal_kriging"):  # simple: media = la de los compósitos del dominio
         kw = vario.kriging_kwargs() if vario is not None else {}
+        if method == "universal_kriging":  # deriva lineal (kriging.universal_kriging_3d)
+            kw["drift"] = 1
         s = search or {"min": 1, "max": 24, "radii": None}
         grade[mask] = (simple_kriging_3d if method == "simple_kriging" else ordinary_kriging_3d)(
-            xyz, vals, centers[mask], n_neighbors=s["max"], min_samples=s["min"], search_radii=s["radii"], **kw)
+            xyz, vals, centers[mask], **search_kwargs(s, hole_ids), **kw)
     elif method == "nearest":  # vecino más cercano (polígonos 3D): sin suavizado, referencia de sesgo
         from scipy.spatial import cKDTree
         grade[mask] = vals[cKDTree(xyz).query(centers[mask])[1]]
@@ -366,10 +388,9 @@ def domain_block_model(model, domain, xyz, vals, hole_ids, block=(10.0, 10.0, 10
         grade[mask] = idw(xyz, vals, centers[mask], n_neighbors=12)
     vox.cell_data["grade"] = grade
     vox.cell_data["domain"] = mask.astype(np.uint8)
-    # la clasificación usa la búsqueda solo si el usuario la cambió: por defecto su varianza usa 16 vecinos, no 24
-    cs = search if search and search != {"min": 1, "max": 24, "radii": None} else None
+    # la clasificación usa la misma búsqueda que el kriging y la xval (decisión del usuario, 2026-12-07)
     vox.cell_data["class"] = classify(xyz, vals, hole_ids, centers, mask & np.isfinite(grade), vario, n=3, n_holes=5, k=3,
-                                      search=cs)
+                                      search=search or {"min": 1, "max": 24, "radii": None})
     return vox
 
 
@@ -405,7 +426,7 @@ def classify(xyz, vals, hole_ids, centers, mask, vario, n=3, n_holes=None, k=3, 
     if vario is not None:
         kw = vario.kriging_kwargs()
         if search is not None:
-            kw.update(n_neighbors=search["max"], min_samples=search["min"], search_radii=search["radii"])
+            kw.update(search_kwargs(search, hole_ids))
         _, krig_var = ordinary_kriging_3d_variance(xyz, vals, centers[mask], **kw)
         # Normalizar varianza por sill
         rel_var = krig_var / max(sill, 1e-9)
@@ -428,10 +449,11 @@ def classify(xyz, vals, hole_ids, centers, mask, vario, n=3, n_holes=None, k=3, 
     return out
 
 
-def indicator_kriging(xyz, vals, targets, cutoff, vario, search=None):
+def indicator_kriging(xyz, vals, targets, cutoff, vario, search=None, hole_ids=None):
     """Kriging de indicadores: P(ley ≥ cutoff) en `targets`. Indicador 1[ley ≥ cutoff] de los compósitos, su propio
     variograma (ajustado con el modelo, la orientación y las razones de `vario`, el de la ley) y kriging ordinario con
-    la búsqueda `search` de domain_block_model; recortado a [0, 1] (los pesos negativos lo sacan del rango).
+    la búsqueda `search` de domain_block_model (hole_ids: sondaje de cada compósito, para "per_hole"); recortado a
+    [0, 1] (los pesos negativos lo sacan del rango).
     -> (M,) probabilidades (NaN donde la búsqueda no junta el mínimo de compósitos)."""
     ind = (np.asarray(vals, float) >= cutoff).astype(float)
     if ind.min() == ind.max():  # todos sobre o todos bajo el corte: sin varianza que ajustar
@@ -439,8 +461,7 @@ def indicator_kriging(xyz, vals, targets, cutoff, vario, search=None):
     iv = Variogram(xyz, ind, model=vario.model_type, bearing=vario.bearing, plunge=vario.plunge, dip=vario.dip,
                    aniso_ratios=vario.aniso_ratios)
     s = search or {"min": 1, "max": 24, "radii": None}
-    p = ordinary_kriging_3d(xyz, ind, targets, n_neighbors=s["max"], min_samples=s["min"], search_radii=s["radii"],
-                            **iv.kriging_kwargs())
+    p = ordinary_kriging_3d(xyz, ind, targets, **search_kwargs(s, hole_ids), **iv.kriging_kwargs())
     return np.clip(p, 0.0, 1.0)
 
 
@@ -563,23 +584,26 @@ def swath(xyz, vals, blocks, axis, width):
     return tuple(np.array(r) for r in zip(*rows))
 
 
-def cross_validate(xyz, vals, vario=None, n=300, seed=0, search=None, method="kriging", mean=None):
+def cross_validate(xyz, vals, vario=None, n=300, seed=0, search=None, method="kriging", mean=None, hole_ids=None):
     """Validación cruzada (dejar uno fuera) del kriging en `n` compósitos al azar, con la búsqueda `search`
-    de domain_block_model (None = 24 vecinos sin radio). method "simple_kriging": kriging simple con media
-    `mean` fija (None = media de `vals`); otro método (idw, nearest) se valida con kriging ordinario.
+    de domain_block_model (None = 24 vecinos sin radio; hole_ids para "per_hole"). method "simple_kriging": kriging simple con media
+    `mean` fija (None = media de `vals`); "universal_kriging": con deriva lineal; otro método (idw, nearest) se valida con kriging ordinario.
     -> (real, estimado, {sesgo, R, RMSE}) solo de los estimados; los que la búsqueda deja sin estimar (NaN)
     se excluyen y se cuentan en la clave extra "sin estimar"."""
     idx = np.random.default_rng(seed).choice(len(vals), size=min(n, len(vals)), replace=False)
     kw = vario.kriging_kwargs() if vario is not None else {}
     if method == "simple_kriging":
         kw["mean"] = float(np.mean(vals)) if mean is None else float(mean)
+    if method == "universal_kriging":
+        kw["drift"] = 1
     s = search or {"min": 1, "max": 24, "radii": None}
     est = np.empty(len(idx))
     keep = np.ones(len(vals), bool)
+    holes = None if hole_ids is None else np.asarray(hole_ids)
     for j, i in enumerate(idx):
         keep[i] = False
-        est[j] = ordinary_kriging_3d(xyz[keep], vals[keep], xyz[i:i + 1], n_neighbors=s["max"], min_samples=s["min"],
-                                     search_radii=s["radii"], **kw)[0]
+        est[j] = ordinary_kriging_3d(xyz[keep], vals[keep], xyz[i:i + 1], **search_kwargs(
+            s, None if holes is None else holes[keep]), **kw)[0]
         keep[i] = True
     ok = np.isfinite(est)
     real, est = vals[idx][ok], est[ok]
@@ -812,6 +836,54 @@ def demo():
                          search={"min": 1, "max": 24, "radii": [5.0, 5.0, 5.0]})) == [3, 3, 3]
     assert list(classify(cxyz, cval, chid, pts, np.ones(3, bool), vstub, n=3, n_holes=5, k=3,
                          search={"min": 1, "max": 16, "radii": None})) == list(cls)
+
+    # búsqueda por octantes y por sondaje (2026-12-07): claves en 0 = la de siempre (bit a bit); activas, la xval
+    # dejando uno fuera es el kriging restringido directo (sondaje del compósito i en hids[keep])
+    assert search_kwargs(dflt) == dict(n_neighbors=24, min_samples=1, search_radii=None)
+    x0 = cross_validate(ax, av, ga, n=200, search={**dflt, "octant": 0, "per_hole": 0})
+    assert np.array_equal(x0[1], xa[1]) and x0[2] == xa[2]
+    hids, so = np.arange(len(av)) // 8, {**dflt, "octant": 2, "per_hole": 3}
+    xo = cross_validate(ax, av, ga, n=10, search=so, hole_ids=hids)
+    direct = []
+    for i in np.random.default_rng(0).choice(len(av), 10, replace=False):
+        keep[:] = True
+        keep[i] = False
+        direct.append(ordinary_kriging_3d(ax[keep], av[keep], ax[i:i + 1], n_neighbors=24, max_per_octant=2,
+                                          max_per_hole=3, hole_ids=hids[keep], **ga.kriging_kwargs())[0])
+    keep[:] = True
+    assert np.allclose(xo[1], direct, atol=1e-12) and not np.allclose(xo[1], cross_validate(ax, av, ga, n=10)[1])
+    # kriging universal en la xval: = universal_kriging_3d dejando uno fuera, distinto del ordinario
+    from .kriging import universal_kriging_3d
+    xu = cross_validate(ax, av, ga, n=10, method="universal_kriging")
+    direct = []
+    for i in np.random.default_rng(0).choice(len(av), 10, replace=False):
+        keep[i] = False
+        direct.append(universal_kriging_3d(ax[keep], av[keep], ax[i:i + 1], n_neighbors=24, **ga.kriging_kwargs())[0])
+        keep[i] = True
+    assert np.allclose(xu[1], direct, atol=1e-12) and not np.allclose(xu[1], cross_validate(ax, av, ga, n=10)[1])
+    # dos escalas: el kriging con las 2 estructuras ajustadas difiere del de una estructura ajustada
+    tq = r7.uniform(0, 400, (40, 3))
+    v1 = Variogram(x2, y2)
+    assert len(v2.structures) == 2 and not np.allclose(ordinary_kriging_3d(x2, y2, tq, n_neighbors=24, **k2),
+                                                      ordinary_kriging_3d(x2, y2, tq, n_neighbors=24, **v1.kriging_kwargs()),
+                                                      atol=1e-3)
+    # 2 estructuras fijadas a mano (5 valores): exactas; la 1.ª toma meseta − nugget − meseta 2.ª; alcance mayor =
+    # el de la más larga; un valor None toma el de la 2.ª ajustada; meseta 2.ª ≥ meseta − nugget es inválida
+    m2 = Variogram(x2, y2, n_structures=2, manual=(0.05, 0.6, 20.0, 0.3, 150.0))
+    assert m2.structures == [(0.05, 0.6 - 0.05 - 0.3, 20.0), (0.0, 0.3, 150.0)], m2.structures
+    assert np.isclose(m2.nugget + sum(s for _n, s, _r in m2.structures), m2.sill) and m2.sill == 0.6
+    assert m2.range_major == 150.0 and m2.kriging_kwargs()["structures"] == [(0.6 - 0.05 - 0.3, 20.0), (0.3, 150.0)]
+    assert Variogram(x2, y2, n_structures=2, manual=(0.05, 0.6, 20.0, None, None)).structures[1] == v2.structures[1]
+    try:
+        Variogram(x2, y2, n_structures=2, manual=(0.05, 0.6, 20.0, 0.55, 150.0))
+        raise AssertionError("nugget + meseta 2.ª ≥ meseta debe fallar")
+    except ValueError:
+        pass
+    # curva del modelo de la pestaña (meseta − cov): con una estructura = nugget + (meseta − nugget)·modelo, γ(0) = 0
+    hh = np.linspace(0, 400, 50)
+    assert np.allclose(v.sill - v.cov(hh), (v.nugget + (v.sill - v.nugget) * v._single_model(hh, v.range_major)) * (hh > 0))
+    assert np.allclose(m2.sill - m2.cov(hh), (0.05 + 0.25 * spherical(hh, 0, 1, 20.0) + 0.3 * spherical(hh, 0, 1, 150.0))
+                       * (hh > 0))
 
     print(f"estimation: OK  {v}\n  validación cruzada RMSE: isótropo {rmse['iso']:.3f}, bien orientado "
           f"{rmse['bien']:.3f}, girado 90° {rmse['girado']:.3f}; búsqueda chica: {np.isnan(small).sum()} sin estimar")

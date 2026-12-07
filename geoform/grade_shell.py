@@ -35,6 +35,23 @@ def indicator_shell(xyz, vals, cutoff, grid, mask=None, iso=0.5, A=None):
     return field, vol, g.contour([iso], scalars="f")
 
 
+def shell_stats(field, cell_volume, density, grade, unit, iso=0.5):
+    """Tonelaje y ley dentro de la envolvente (bloques con campo ≥ iso; NaN = fuera). density y grade por bloque
+    (grade NaN = sin ley estimada). Ley media ponderada por toneladas (con una sola densidad = media simple, como
+    grade_tonnage) y metal = t con ley × ley × metal_factor(unit). -> {volumen, t, t_ley, ley, metal, frac_ley}
+    (frac_ley = fracción del volumen de la envolvente con ley estimada)."""
+    from .estimation import metal_factor
+
+    inside = np.nan_to_num(np.asarray(field, float), nan=iso - 1.0) >= iso
+    t = cell_volume * np.asarray(density, float)[inside]
+    ok = np.isfinite(np.asarray(grade, float)[inside])
+    g = np.asarray(grade, float)[inside][ok]
+    t_ley = float(t[ok].sum())
+    ley = float((t[ok] * g).sum() / t_ley) if t_ley > 0 else 0.0
+    return {"volumen": float(inside.sum() * cell_volume), "t": float(t.sum()), "t_ley": t_ley, "ley": ley,
+            "metal": t_ley * ley * metal_factor(unit), "frac_ley": float(ok.mean()) if inside.any() else 0.0}
+
+
 def demo():
     import pyvista as pv
     # (a) esfera de radio R: ley 2 dentro y 0,1 fuera en sondajes verticales cada 10 m -> volumen ±15 % y centro
@@ -61,6 +78,22 @@ def demo():
     assert np.isnan(f3[~half]).all() and abs(v3 / vol - 0.5) < 0.1 and m3.n_open_edges == 0, v3 / vol
     # corte sobre todas las leyes: indicador 0 en todo, sin envolvente
     assert indicator_shell(xyz, vals, 5.0, grid)[1] == 0.0
+    # tonelaje y ley: una sola unidad de densidad 2,7 -> t = volumen × 2,7; ley solo en la mitad oeste (ley 2 y 1
+    # alternadas -> media = la de esos bloques, entre 1 y 2); metal = t con ley × ley / 100 (unidad %)
+    cv = float(np.prod(grid.spacing))
+    gr = np.where(half, np.where(np.arange(len(field)) % 2, 2.0, 1.0), np.nan)
+    s = shell_stats(field, cv, np.full(len(field), 2.7), gr, "%")
+    ins = field >= 0.5
+    assert s["volumen"] == vol and np.isclose(s["t"], vol * 2.7, rtol=1e-12), s
+    assert np.isclose(s["t_ley"], (ins & half).sum() * cv * 2.7) and np.isclose(s["frac_ley"], (ins & half).sum() / ins.sum())
+    assert np.isclose(s["ley"], np.nanmean(gr[ins]), rtol=1e-12) and 1 < s["ley"] < 2, s
+    assert np.isclose(s["metal"], s["t_ley"] * s["ley"] / 100, rtol=1e-12), s
+    # a mano: 2 bloques de 10 m³, densidades 2 y 3, leyes 1 y 2 -> 50 t, ley (20·1 + 30·2)/50 = 1,6 %, metal 0,8 t;
+    # el tercero está fuera (campo 0,4) y el cuarto dentro sin ley (NaN)
+    s = shell_stats([0.9, 0.6, 0.4, 0.7], 10.0, [2.0, 3.0, 5.0, 4.0], [1.0, 2.0, 9.0, np.nan], "%")
+    assert (s["volumen"], s["t"], s["t_ley"]) == (30.0, 90.0, 50.0) and np.isclose(s["ley"], 1.6), s
+    assert np.isclose(s["metal"], 0.8) and np.isclose(s["frac_ley"], 2 / 3), s
+    assert shell_stats([0.1, np.nan], 10.0, [2.0, 2.0], [1.0, 1.0], "g/t")["t"] == 0.0  # envolvente vacía
     print(f"grade_shell: OK  esfera R {R:g}: volumen {vol:,.0f} m³ / {v0:,.0f} ({vol / v0 - 1:+.1%}), "
           f"centro a {np.linalg.norm(cc - c0):.2f} m")
 
