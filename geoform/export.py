@@ -160,7 +160,24 @@ def export_all(project, out_dir, formats=("dxf", "obj", "stl", "ply", "tsurf", "
             out.append(write_tsurf(fault_mesh, os.path.join(out_dir, f"{f['name']}.ts"), f["name"]))
         if "vtk" in formats:
             out.append(write_vtk(fault_mesh, os.path.join(out_dir, f"{f['name']}.vtk")))
-    
+
+    # envolventes de ley por RBF de indicador (project.grade_shells): una malla por corte, en cota (flip)
+    for c, (_f, _v, gmesh) in getattr(project, "grade_shells", {}).items():
+        if not gmesh.n_points:  # corte sobre todas las leyes: sin envolvente
+            continue
+        name, gmesh = f"envolvente_indicador_{project.cfg['element']}_{c:g}", flip(gmesh)
+        if "dxf" in formats:
+            out.append(write_dxf(gmesh, os.path.join(out_dir, f"{name}.dxf"), name))
+        for ext in ("obj", "stl", "ply"):
+            if ext in formats:
+                p = os.path.join(out_dir, f"{name}.{ext}")
+                gmesh.extract_surface(algorithm="dataset_surface").triangulate().save(p)
+                out.append(p)
+        if "tsurf" in formats:
+            out.append(write_tsurf(gmesh, os.path.join(out_dir, f"{name}.ts"), name))
+        if "vtk" in formats:
+            out.append(write_vtk(gmesh, os.path.join(out_dir, f"{name}.vtk")))
+
     if project.blocks is not None:
         if "csv" in formats:
             out.append(write_block_csv(project, os.path.join(out_dir, "block_model.csv")))
