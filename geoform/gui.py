@@ -846,6 +846,12 @@ class MainWindow(QtWidgets.QMainWindow):
                          ("Radio semi-mayor", radii[1]), ("Radio menor", radii[2])]:
             f.addRow(lab, wid)
         smin.setToolTip("Un bloque con menos muestras dentro del elipsoide queda sin estimar")
+        soct = QtWidgets.QSpinBox(minimum=0, maximum=200, value=sc.get("octant", 0), specialValueText="sin límite")
+        shole = QtWidgets.QSpinBox(minimum=0, maximum=200, value=sc.get("per_hole", 0), specialValueText="sin límite")
+        soct.setToolTip("Máximo de muestras por octante del elipsoide (0 = sin límite)")
+        shole.setToolTip("Máximo de muestras de un mismo sondaje (0 = sin límite)")
+        f.addRow("Máx. por octante", soct)
+        f.addRow("Máx. por sondaje", shole)
 
         def apply():
             if mode.currentData() == "manual" and nug.value() >= sill.value():
@@ -862,7 +868,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 "bearing": bearing.value(), "plunge": plunge.value(), "dip": dip.value()}
             r = [s.value() for s in radii]
             self.project.cfg["search"] = {"min": smin.value(), "max": smax.value(),
-                                          "radii": [x or 1e9 for x in r] if any(r) else None}  # 0 = sin límite
+                                          "radii": [x or 1e9 for x in r] if any(r) else None,  # 0 = sin límite
+                                          **{k: s.value() for k, s in (("octant", soct), ("per_hole", shole))
+                                             if s.value()}}  # 0 = sin la clave: la búsqueda de siempre
             self.log(f"Variograma {self.project.cfg['variogram']} · búsqueda {self.project.cfg['search']}")
             self.rebuild(estimate_only=True)
 

@@ -183,6 +183,7 @@ class Project:
             vals = np.minimum(vals, self.cfg["topcut"])
             self.log(f"Top-cut {self.cfg['topcut']}: {n} compósitos recortados")
         self.comp = (xyz, vals)
+        self.comp_hids = hids  # sondaje de cada compósito de self.comp (búsqueda con máximo por sondaje)
         self.all_comp = domain_composites(self.collars, self.surveys, self.intervals, self.assays,
                                           None, self.cfg["composite"])[:2]
         vc = self.cfg["variogram"]
@@ -211,7 +212,7 @@ class Project:
             # validación cruzada solo con compósitos del dominio: valida el variograma, que se ajusta con ellos
             # misma búsqueda y método que los bloques; kriging simple con la media de los bloques (la de ev)
             self.xval = cross_validate(xyz, vals, self.vario, search=self.cfg["search"], method=self.cfg["method"],
-                                       mean=float(np.mean(ev)))
+                                       mean=float(np.mean(ev)), hole_ids=hids)
             self.log("Validación cruzada: " + ", ".join(f"{k} {v:.3f}" for k, v in self.xval[2].items()))
             if len(self.xval[0]) == 0:  # la búsqueda no estimó ningún compósito: sin gráfico de validación
                 self.xval = None
@@ -256,7 +257,8 @@ class Project:
         cuts = sorted(set(self.cfg["indicator_cutoffs"]))  # la corrección de orden pide cortes crecientes
         raw = np.full((b.n_cells, len(cuts)), np.nan)
         for j, c in enumerate(cuts):
-            raw[m, j] = indicator_kriging(self.comp[0], self.comp_raw, centers, c, self.vario, self.cfg["search"])
+            raw[m, j] = indicator_kriging(self.comp[0], self.comp_raw, centers, c, self.vario, self.cfg["search"],
+                                          self.comp_hids)
         fixed = order_relations(raw)
         if len(cuts) > 1:
             d = np.abs(fixed - raw)
@@ -670,6 +672,28 @@ def demo():
             json.dump({k: v for k, v in q.cfg.items() if k != "grade_shells"}, fh)
         assert Project.open(fh.name).cfg["grade_shells"] == []
     print(f"envolventes de ley: ≥ 0,5 {v05:,.0f} m³ · ≥ 1 {v1:,.0f} m³")
+    # búsqueda por octantes y máximo por sondaje (2026-12-07), en una copia: `p` y `p.cfg` quedan como estaban
+    import copy
+    import time
+
+    gd = p.blocks.cell_data["grade"]
+    q = copy.copy(p)
+    q.cfg = {**p.cfg, "search": {**p.cfg["search"], "octant": 2, "per_hole": 3}, "simulations": 0, "grade_shells": []}
+    q.log = lambda *_: None
+    t0 = time.perf_counter()
+    q.estimate()
+    t_oct = time.perf_counter() - t0
+    go = q.blocks.cell_data["grade"]
+    ok = np.isfinite(gd)
+    assert np.isfinite(go).sum() > 0.99 * ok.sum() and not np.allclose(go[ok], gd[ok]), np.isfinite(go).sum()
+    assert q.xval is not None and q.xval[2]["RMSE"] != p.xval[2]["RMSE"]
+    assert np.array_equal(p.blocks.cell_data["grade"], gd, equal_nan=True)
+    assert p.cfg["search"] == DEFAULTS["search"] and "octant" not in DEFAULTS["search"]
+    with tempfile.TemporaryDirectory() as tmp:  # guardar/abrir conserva las claves; sin ellas, la búsqueda de siempre
+        assert Project.open(q.save(os.path.join(tmp, "octantes.geoform"))).cfg["search"] == q.cfg["search"]
+    print(f"búsqueda octantes 2 + por sondaje 3: {int(np.isfinite(go).sum())} bloques estimados (por defecto "
+          f"{int(ok.sum())}), ley media {np.nanmean(go):.4f} (por defecto {np.nanmean(gd):.4f}), xval RMSE "
+          f"{q.xval[2]['RMSE']:.4f}, estimación {t_oct:.1f} s")
     # validación cruzada y clasificación con cfg["search"] y cfg["method"]: por defecto, los números de antes
     # (2026-12-05: sesgo, R, RMSE; Medido / Indicado / Inferido en t)
     from .estimation import classify, cross_validate
