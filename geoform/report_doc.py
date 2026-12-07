@@ -355,8 +355,13 @@ def _content(p):
                                 f"{(q >= 0.5).sum() / max(np.isfinite(q).sum(), 1):.1%}", f"{(q >= 0.5).sum() * bt:,.0f}")
                                for x, q in ind], align="rrrrr"))
         if p.grade_shells:  # como ENVOLVENTES DE LEY de Project.report()
-            row.append(_table("Envolventes de ley (indicador)", [f"Corte {el} {un}", "Volumen (m³)"],
-                              [(f"{x:.2f}", f"{vol:,.0f}") for x, (_f, vol, _m) in p.grade_shells.items()], align="rr"))
+            gst = getattr(p, "grade_shell_stats", {})
+            row.append(_table("Envolventes de ley (indicador)",
+                              [f"Corte {el} {un}", "Volumen (m³)", "Toneladas", "Ley media", "Metal (t)", "% con ley"],
+                              [(f"{x:.2f}", f"{vol:,.0f}") + ((f"{gst[x]['t']:,.0f}", f"{gst[x]['ley']:.3f}",
+                                                                f"{gst[x]['metal']:,.0f}", f"{gst[x]['frac_ley']:.1%}")
+                                                               if x in gst else ("—",) * 4)
+                               for x, (_f, vol, _m) in p.grade_shells.items()], align="rrrrrr"))
         if row:
             out.append(("tables", row))
         if p.pit is not None:
